@@ -982,7 +982,7 @@ class RinGUI(BaseTestGUI):
 
         # IP / port / 保存路径
         self._add_param_entry(param_frame, "osa_ip", "IP地址:", self.params["osa_ip"], row=0)
-        self._add_param_entry(param_frame, "dc_value", "DC值:", "2.4", row=1)
+        self._add_param_entry(param_frame, "dc_value", "DC值:", str(self.params["dc_initial"]), row=1)
         #self._add_param_entry(param_frame, "osa_port", "端口:", str(self.params["osa_port"]), row=1)
         self._add_param_entry(param_frame, "save_path", "保存路径:", self.params["save_path"], row=2)
 
@@ -1128,7 +1128,7 @@ class RinGUI(BaseTestGUI):
             self.log(f"[参数] DC 输入值 = {dc_input:.2f}，内部使用值 = {dc_for_ra:.2f}")
         except Exception:
             messagebox.showwarning("警告", "DC 值输入无效，将使用默认 2.40V")
-            dc_for_ra = 1.20
+            dc_for_ra = CFG.rin.dc_internal
 
         # 创建仪器 + 测试实例
         inst = FSV3004Instrument(log_func=self.log)

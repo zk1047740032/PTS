@@ -118,7 +118,8 @@ PARAM_SCHEMA: OrderedDict[str, OrderedDict[str, list[tuple[str, str]]]] = Ordere
 
     # ======================== RIN (path_a/Rin_FSV3004.py) ========================
     ("RIN", OrderedDict([
-        ("RIN 测量 — 放大", [
+        ("RIN 测量 — DC / 放大", [
+            ("rin.dc_initial",  "DC值"),
             ("rin.amplification", "放大倍数"),
         ]),
         ("RIN 测量 — 弛豫振荡峰值搜索", [
