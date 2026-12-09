@@ -52,7 +52,7 @@ class DFBLaserController:
     # ---- 以下为设置指令（来自 docs/DFB协议.md 第 119-204 行）----
     CMD_SET_CURRENT1 = 0xA3   # 设置电流1 ( 2B 两位小数 + 1B 保存标志)
     CMD_SET_CURRENT2 = 0xA4   # 设置电流2
-    CMD_SET_TEMP_GRATING = 0xA5  # 设置光栅温度 (2B 三位小数 + 1B 保存标志)
+    CMD_SET_TEMP_GRATING = 0xA5  # 设置光栅温度 (2B 无符号，三位小数 + 1B 保存标志)
                                 # 温度*1000 = (波长*10000 - Wave_T_offset) * 10000 / Wave_T_index
     CMD_SET_POWER_MODE = 0x5A   # 功率模式设置 (2B Power_Set + 1B 开关)
     CMD_SET_CURRENT_SW = 0xA8   # 电流开关 (1B 开关 + 1B 保存标志)
@@ -194,7 +194,7 @@ class DFBLaserController:
             self.log(f"[DFB激光器] 读取波长失败: {e}")
             return None
 
-    def set_wavelength_nm(self, val_nm: float):
+    def set_wavelength_nm(self, val_nm: float) -> None:
         """设置中心波长 —— 协议 0xA5（光栅温度）
         公式（docs/DFB协议.md 第 127 行）：
             温度*1000 = (波长*10000 - Wave_T_offset) * 10000 / Wave_T_index
@@ -211,14 +211,8 @@ class DFBLaserController:
             # 按协议公式计算温度原始值（已带三位小数）
             target_raw = int(round(val_nm * 10000))
             temp_raw = int(round((target_raw - self._wave_t_offset) * 10000 / self._wave_t_index))
-            # 2 字节有符号温度区间 [-32768, 32767]，超出范围则截断并告警
-            if temp_raw < -32768 or temp_raw > 32767:
-                self.log(f"[DFB激光器] 警告：计算温度 {temp_raw} 超 2 字节范围，已截断")
-                temp_raw = max(-32768, min(32767, temp_raw))
-            # 0xA5 帧 payload: 温度(2B, big, signed) + 保存标志(0/1)
-            payload = temp_raw.to_bytes(2, 'big', signed=True) + bytes([0])
-            self._send_frame(self.CMD_SET_TEMP_GRATING, payload)
-            self.log(f"[DFB激光器] 已设置波长: {val_nm:.6f} nm → 光栅温度 {temp_raw/1000.0:.3f} °C")
+            self._send_grating_temperature(temp_raw)
+            self.log(f"[DFB激光器] 已发送波长设置指令: {val_nm:.6f} nm → 光栅温度 {temp_raw / 1000.0:.3f} °C")
             time.sleep(0.5)
         except Exception as e:
             self.log(f"[DFB激光器] 设置波长失败: {e}")
@@ -260,19 +254,22 @@ class DFBLaserController:
             self.log(f"[DFB激光器] 读取温度失败: {e}")
             return None
 
-    def set_temperature_c(self, val_c: float):
-        """设置光栅温度 —— 协议 0xA5
-        协议帧: 50 00 ADDR A5 03 温度(2B, signed, ×1000) 保存标志(1B, 0=不保存) sum xor 0D 0A
+    def _send_grating_temperature(self, temp_raw: int) -> None:
+        """发送 0xA5 温度指令，温度字段与 0xB7 回读的光栅设定温度格式一致。
+
+        temp_raw 为温度乘以 1000 后的整数，超出编码范围时抛出 ValueError。
         """
+        if not 0 <= temp_raw <= 0xFFFF:
+            raise ValueError(f"光栅温度 {temp_raw / 1000.0:.3f} °C 超出编码范围（0.000～65.535 °C）")
+        payload = temp_raw.to_bytes(2, 'big', signed=False) + b'\x00'  # 保存标志为 0，不保存
+        self._send_frame(self.CMD_SET_TEMP_GRATING, payload)
+
+    def set_temperature_c(self, val_c: float) -> None:
+        """设置光栅温度，val_c 的单位为 °C。"""
         try:
-            val_raw = int(round(val_c * 1000))  # 温度 ×1000，保留三位小数
-            if val_raw < -32768 or val_raw > 32767:
-                self.log(f"[DFB激光器] 温度 {val_c:.3f} °C 超出 2 字节有符号范围，已截断")
-                val_raw = max(-32768, min(32767, val_raw))
-            # 0xA5 帧 payload: 温度(2B, big, signed) + 保存标志(1B, 0=不保存)
-            payload = val_raw.to_bytes(2, 'big', signed=True) + bytes([0])
-            self._send_frame(self.CMD_SET_TEMP_GRATING, payload)
-            self.log(f"[DFB激光器] 已设置光栅温度: {val_c:.3f} °C")
+            temp_raw = int(round(val_c * 1000))
+            self._send_grating_temperature(temp_raw)
+            self.log(f"[DFB激光器] 已发送光栅温度指令: {temp_raw / 1000.0:.3f} °C")
             time.sleep(0.5)
         except Exception as e:
             self.log(f"[DFB激光器] 设置温度失败: {e}")
