@@ -311,15 +311,21 @@ class SingleFrequency(VisaInstrument):
         if cmd_map:
             self.CMD.update(cmd_map)
 
-    def connect(self):
-        ok = super().connect(visa_address(self.ip, kind="socket5025"), idn=True)
-        if not ok:
+    def connect(self) -> bool:
+        """优先通过 VXI-11 连接频谱仪，失败时尝试 TCP Socket 5025。"""
+        for protocol, address_kind in (("VXI-11", "inst0"), ("TCP Socket 5025", "socket5025")):
+            self.log(f"[频谱仪] 尝试通过 {protocol} 连接 {self.ip}")
+            address = visa_address(self.ip, kind=address_kind)
+            if super().connect(address, idn=True):
+                break
+            self.close()
+        else:
+            self.log("[频谱仪] VXI-11 和 TCP Socket 5025 均连接失败")
             return False
         self.sa = self.inst  # 业务别名
         self.sa.encoding = 'latin-1'  # 避免仪器返回非ASCII字节时解码失败
 
-        idn = self._idn
-        self.log(f"[频谱仪] 已连接：{idn}")
+        self.log(f"[频谱仪] 已通过 {protocol} 连接：{self._idn}")
 
         self.write(":CALC:MARK1:MODE NORM")        # 普通标记模式（必须）
         self.write(":CALC:MARK1 ON")                # 打开标记1显示
@@ -1046,12 +1052,14 @@ class SingleFrequencyGUI(BaseTestGUI):
 
         # DFB 激光器初始化（串口 RS-485，温度通过 0xA5 命令控制光栅温度）
         lc = DFBLaserController(port=str(p['DFB串口']), log_func=self.log)
+        wl0 = cur0 = temp0 = None
 
         try:
             # 连接设备
             lc.open()
             self.lc = lc
-            sa.connect()
+            if not sa.connect():
+                return
             sa.set_avg(on=True, count=CFG.single_freq.avg_count)
 
             # 启动异步实时参数刷新：后台线程做串口 IO，GUI 线程只消费队列
@@ -1333,7 +1341,8 @@ class SingleFrequencyGUI(BaseTestGUI):
                     time.sleep(2.0)
                     self.log(f"[恢复] 温度已恢复到初始值: {temp0:.2f} °C")
 
-                self.log("[恢复] 设备已恢复到初始状态")
+                if wl0 is not None or cur0 is not None or temp0 is not None:
+                    self.log("[恢复] 设备已恢复到初始状态")
             except Exception as e:
                 self.log(f"[警告] 恢复初始状态时出错: {e}")
             finally:
