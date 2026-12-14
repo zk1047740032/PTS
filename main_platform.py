@@ -146,6 +146,12 @@ def run_module_process(module_name, start_method, msg_queue, cmd_queue, one_clic
                     except: pass
 
                     method = getattr(app_instance, start_method)
+                    if module_name == "单频" and not (app_instance.worker and app_instance.worker.is_alive()):
+                        # 一键测试会自动关闭单频子进程，预览窗口由主平台持有。
+                        app_instance._one_click_test = True
+                        app_instance.on_peak_preview = lambda title, images: msg_queue.put(
+                            (module_name, "peak_preview", (title, images))
+                        )
                     method() # 启动测试（非阻塞，各模块内创建后台线程）
                 else:
                     msg_queue.put((module_name, "warning", f"未找到启动方法 {start_method}"))
@@ -1144,6 +1150,10 @@ class IntegratedPlatform:
                 
                 if type_ == "running":
                     self.log(module, msg, "running")
+                elif type_ == "peak_preview":
+                    from path_a.peak_preview import PeakPreview
+                    title, images = msg
+                    PeakPreview(self.root, title, images)
                 elif type_ == "completed":
                     self.log(module, msg, "completed")
                     # 进程正常退出，清理引用

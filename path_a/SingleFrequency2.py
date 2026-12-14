@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import os
-import shutil
 import struct
 import sys
 import threading
@@ -13,12 +12,11 @@ import tkinter as tk
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
-from PIL import Image, ImageTk
 from serial.tools import list_ports
 
 if __package__ in (None, ""):
@@ -27,17 +25,11 @@ if __package__ in (None, ""):
 from core import BaseTestGUI
 from core.config import CFG
 from path_a.SingleFrequency import DFBLaserController, PeakDetector, SingleFrequency
+from path_a.peak_preview import BODY, LINE, SMALL, TINT, PeakPreview, PeakScreenshot, make_button, make_section
 from utils.theme import (
     COLOR_ACCENT, COLOR_ACCENT_HOVER, COLOR_BG, COLOR_ENTRY_BORDER, COLOR_LOG_ERROR,
     COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY, COLOR_WHITE, FONT_FAMILY, FONT_SIZE_BODY, dpix,
 )
-
-BODY = (FONT_FAMILY, FONT_SIZE_BODY)
-SMALL = (FONT_FAMILY, 9)
-HEADING = (FONT_FAMILY, 11, "bold")
-LINE = "#DEE5EF"
-TINT = "#EAF1FF"
-
 
 STOP_HZ = 18_000_000_000
 RBW_HZ = 100_000
@@ -254,16 +246,6 @@ class FullSpanAnalyzer(SingleFrequency):
 
 class ScanStopped(Exception):
     """用户请求结束当前测试。"""
-
-
-@dataclass(frozen=True)
-class PeakScreenshot:
-    """一段已保存的出峰截图及图中标注的主峰。"""
-
-    path: Path
-    segment: str
-    frequency_hz: float
-    power_dbm: float
 
 
 class ScanRunner:
@@ -532,34 +514,13 @@ class SingleFrequency2GUI(BaseTestGUI):
         actions.pack(side="right")
         self.state_badge = tk.Label(actions, bg=COLOR_WHITE, font=(FONT_FAMILY, 10, "bold"))
         self.state_badge.pack(side="left", padx=(0, dpix(14)))
-        self.coarse = self._button(actions, "粗扫", lambda: self._start(False))
-        self.fine = self._button(actions, "细扫", lambda: self._start(True))
-        self.pause = self._button(actions, "暂停", self._toggle_pause)
-        self.stop = self._button(actions, "停止测试", self._stop)
+        self.coarse = make_button(actions, "粗扫", lambda: self._start(False))
+        self.fine = make_button(actions, "细扫", lambda: self._start(True))
+        self.pause = make_button(actions, "暂停", self._toggle_pause)
+        self.stop = make_button(actions, "停止测试", self._stop)
         for button in (self.coarse, self.fine, self.pause, self.stop):
             button.configure(width=8, pady=dpix(7), font=(FONT_FAMILY, 10, "bold"))
             button.pack(side="left", padx=(dpix(7), 0))
-
-    @staticmethod
-    def _button(parent: tk.Widget, text: str, command: Callable[[], None]) -> tk.Button:
-        """创建键盘可操作的平面按钮。"""
-        return tk.Button(parent, text=text, command=command, bg=TINT, fg=COLOR_ACCENT_HOVER,
-                         activebackground="#DCE9FF", activeforeground=COLOR_ACCENT_HOVER,
-                         disabledforeground="#8591A3", relief="flat", bd=0, cursor="hand2",
-                         padx=dpix(10), pady=dpix(3), font=SMALL)
-
-    @staticmethod
-    def _section(parent: tk.Widget, title: str) -> Tuple[tk.Frame, tk.Frame]:
-        """创建白底分区及标题行，标题右侧可放单位或操作。"""
-        card = tk.Frame(parent, bg=COLOR_WHITE, highlightbackground=LINE, highlightthickness=1,
-                        padx=dpix(15), pady=dpix(11))
-        header = tk.Frame(card, bg=COLOR_WHITE)
-        header.pack(fill="x", pady=(0, dpix(8)))
-        tk.Frame(header, width=dpix(3), height=dpix(14), bg=COLOR_ACCENT).pack(
-            side="left", padx=(0, dpix(7)))
-        tk.Label(header, text=title, font=HEADING, fg=COLOR_TEXT_PRIMARY,
-                 bg=COLOR_WHITE, pady=0).pack(side="left")
-        return card, header
 
     def _field_row(
         self, parent: tk.Widget, fields: List[Tuple[str, str, str]], *, columns: Optional[int] = None,
@@ -582,17 +543,17 @@ class SingleFrequency2GUI(BaseTestGUI):
                      font=SMALL, padx=0, pady=0).grid(row=0, column=0, sticky="w", pady=(0, dpix(4)))
             if key == "port":
                 entry = ttk.Combobox(cell, width=1, font=BODY)
-                self.refresh = self._button(cell, "刷新", self._refresh_ports)
+                self.refresh = make_button(cell, "刷新", self._refresh_ports)
                 self.refresh.configure(padx=dpix(2))
                 self.refresh.grid(row=1, column=1, padx=(dpix(4), 0), sticky="ns")
             else:
                 entry = ttk.Entry(cell, width=1, font=BODY)
             if key in ("ip", "port"):
-                button = self._button(cell, "连接", lambda k=key: self._toggle_connection(k))
+                button = make_button(cell, "连接", lambda k=key: self._toggle_connection(k))
                 button.grid(row=1, column=2 if key == "port" else 1, padx=(dpix(4), 0), sticky="ns")
                 self.connect_buttons[key] = button
             if key == "output":
-                self.browse = self._button(cell, "浏览", lambda: self.browse_dir(self.fields["output"]))
+                self.browse = make_button(cell, "浏览", lambda: self.browse_dir(self.fields["output"]))
                 self.browse.grid(row=1, column=1, padx=(dpix(6), 0), sticky="ns")
             entry.insert(0, value)
             entry.grid(row=1, column=0, sticky="ew")
@@ -614,7 +575,7 @@ class SingleFrequency2GUI(BaseTestGUI):
         self.options.bind("<Configure>", self._resize_options)
         self.root.bind("<MouseWheel>", self._wheel)
 
-        connection, _ = self._section(self.options, "设备与输出")
+        connection, _ = make_section(self.options, "设备与输出")
         connection.pack(fill="x")
         self._field_row(connection, [
             ("ip", "频谱仪 IP", CFG.network.single_freq_sa),
@@ -624,7 +585,7 @@ class SingleFrequency2GUI(BaseTestGUI):
         tk.Frame(connection, bg=COLOR_WHITE, height=dpix(7)).pack()
         self._field_row(connection, [("output", "输出目录", str(CFG.dirs.root / "SingleFrequency2"))])
 
-        scan, header = self._section(self.options, "扫描参数")
+        scan, header = make_section(self.options, "扫描参数")
         scan.pack(fill="x", pady=(dpix(10), 0))
         tk.Label(header, text="中心 → 高温 → 低温 → 中心", bg=COLOR_WHITE,
                  fg=COLOR_TEXT_SECONDARY, font=SMALL).pack(side="right")
@@ -635,7 +596,7 @@ class SingleFrequency2GUI(BaseTestGUI):
             ("fine2", "细扫 I2 (mA)", ""), ("fine3", "细扫 I3 (mA)", ""),
         ])
 
-        stability, _ = self._section(self.options, "到位与保持")
+        stability, _ = make_section(self.options, "到位与保持")
         stability.pack(fill="x", pady=(dpix(10), 0))
         self._field_row(stability, [
             ("temp_tol", "温度容差 (°C)", "0.05"), ("current_tol", "电流容差 (mA)", "1"),
@@ -646,7 +607,7 @@ class SingleFrequency2GUI(BaseTestGUI):
             ("temp_hold", "温度保持时间 (s)", "3"), ("current_hold", "电流保持时间 (s)", "3"),
         ], columns=3)
 
-        peaks, _ = self._section(self.options, "峰值检测")
+        peaks, _ = make_section(self.options, "峰值检测")
         peaks.pack(fill="x", pady=(dpix(10), 0))
         self._field_row(peaks, [
             ("guard", "邻域点数", str(ScanSettings.guard)),
@@ -692,7 +653,7 @@ class SingleFrequency2GUI(BaseTestGUI):
         self.labels["stage"].set("等待开始")
         self.labels["hits"].set("0")
 
-        progress, header = self._section(right, "扫描进度")
+        progress, header = make_section(right, "扫描进度")
         progress.pack(fill="x")
         tk.Label(header, textvariable=self.labels["mode"], bg=COLOR_WHITE, fg=COLOR_ACCENT,
                  font=(FONT_FAMILY, 10, "bold")).pack(side="left", padx=dpix(10))
@@ -706,7 +667,7 @@ class SingleFrequency2GUI(BaseTestGUI):
         self.progress = tk.Frame(track, bg=COLOR_ACCENT)
         self.total_steps = 0
 
-        live, header = self._section(right, "实时参数")
+        live, header = make_section(right, "实时参数")
         live.pack(fill="x", pady=dpix(10))
         self.condition = tk.Label(header, bg=COLOR_WHITE, fg=COLOR_ACCENT_HOVER, font=BODY)
         self.condition.pack(side="right")
@@ -715,9 +676,9 @@ class SingleFrequency2GUI(BaseTestGUI):
             ("实际电流", "current", "set_current"),
         ])
 
-        logs, header = self._section(right, "运行日志")
+        logs, header = make_section(right, "运行日志")
         logs.pack(fill="both", expand=True)
-        self.copy = self._button(header, "复制日志", self._copy_log)
+        self.copy = make_button(header, "复制日志", self._copy_log)
         self.copy.configure(state="disabled")
         self.copy.pack(side="right")
         tk.Frame(logs, bg=LINE, height=1).pack(fill="x")
@@ -1003,7 +964,7 @@ class SingleFrequency2GUI(BaseTestGUI):
             self._set_busy(False)
             if runner is not None and runner.screenshots:
                 title = f"单频2 · {runner.settings.mode}{self.labels['state'].get()}"
-                PeakPreview(self, title, runner.screenshots)
+                PeakPreview(self.root, title, runner.screenshots)
 
     def _toggle_pause(self) -> None:
         if self.pause_flag.is_set():
@@ -1040,129 +1001,6 @@ class SingleFrequency2GUI(BaseTestGUI):
         """关窗时释放尚未交给扫描线程的手动连接。"""
         self._disconnect("ip")
         self._disconnect("port")
-
-
-class PeakPreview(tk.Toplevel):
-    """按扫描段切换本轮截图，后台按预览区大小加载当前选中图片。"""
-
-    def __init__(self, app: SingleFrequency2GUI, title: str, images: List[PeakScreenshot]) -> None:
-        super().__init__(app.root, bg=COLOR_BG)
-        self.images = images
-        self.title(f"{title} · 出峰截图（{len(images)} 张）")
-        self.transient(app.root)
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        width, height = min(dpix(1080), int(sw * 0.94)), min(dpix(590), int(sh * 0.85))
-        self.geometry(f"{width}x{height}+{(sw - width) // 2}+{(sh - height) // 2}")
-        self.minsize(min(width, dpix(720)), min(height, dpix(360)))
-        self.rowconfigure(0, weight=1)
-        self.columnconfigure(1, weight=1)
-        self._timer: Optional[str] = None
-        self._loader: Optional[threading.Thread] = None
-        self._photo: Optional[ImageTk.PhotoImage] = None
-
-        left, header = app._section(self, "出峰截图")
-        left.grid(row=0, column=0, sticky="ns", padx=dpix(12), pady=dpix(12))
-        tk.Label(header, text=f"{len(images)} 张", bg=COLOR_WHITE, fg=COLOR_TEXT_SECONDARY,
-                 font=SMALL).pack(side="right")
-        self.listbox = tk.Listbox(left, width=18, height=1, font=BODY, exportselection=False,
-                                  activestyle="none", bd=0, highlightthickness=0, fg=COLOR_TEXT_PRIMARY,
-                                  bg=COLOR_WHITE, selectbackground=COLOR_ACCENT, selectforeground=COLOR_WHITE)
-        self.listbox.pack(fill="both", expand=True)
-        for item in images:
-            self.listbox.insert("end", item.segment)
-        self.listbox.selection_set(0)
-        self.listbox.bind("<<ListboxSelect>>", self._select)
-
-        right, header = app._section(self, "频谱预览")
-        right.grid(row=0, column=1, sticky="nsew", padx=(0, dpix(12)), pady=dpix(12))
-        self.peak = tk.Label(header, bg=COLOR_WHITE, fg=COLOR_ACCENT_HOVER, font=BODY)
-        self.peak.pack(side="right")
-        footer = tk.Frame(right, bg=COLOR_WHITE)
-        footer.pack(side="bottom", fill="x", pady=(dpix(8), 0))
-        app._button(footer, "关闭", self.destroy).pack(side="right")
-        self.save = app._button(footer, "另存选中图片", self._save)
-        self.save.pack(side="right", padx=dpix(8))
-        self.filename = tk.Label(footer, bg=COLOR_WHITE, fg=COLOR_TEXT_SECONDARY, font=SMALL, anchor="w")
-        self.filename.pack(fill="x", expand=True)
-        self.preview = tk.Label(right, width=1, height=1, bg=COLOR_WHITE, fg=COLOR_TEXT_SECONDARY, bd=0)
-        self.preview.pack(fill="both", expand=True)
-        self.preview.bind("<Configure>", self._schedule)
-        self.bind("<Escape>", lambda _: self.destroy())
-        self._select()
-        self.listbox.focus_set()
-
-    def _select(self, event: Optional[tk.Event] = None) -> None:
-        indices = self.listbox.curselection()
-        if not indices:
-            return
-        self.current = self.images[indices[0]]
-        self.filename.configure(text=self.current.path.name)
-        self.peak.configure(text=f"主峰  {self.current.frequency_hz / 1e6:.2f} MHz   ·   "
-                                 f"{self.current.power_dbm:.2f} dBm")
-        self.preview.configure(image="", text="正在加载截图…")
-        self.save.configure(state="disabled")
-        self._schedule()
-
-    def _schedule(self, event: Optional[tk.Event] = None) -> None:
-        """合并连续切图和缩放事件，避免同一窗口并发解码多张大图。"""
-        if self._timer:
-            self.after_cancel(self._timer)
-        self._timer = self.after(100, self._load)
-
-    def _load(self) -> None:
-        if self._loader and self._loader.is_alive():
-            self._timer = self.after(40, self._load)
-            return
-        path = self.current.path
-        size = (self.preview.winfo_width(), self.preview.winfo_height())
-
-        def read_image() -> None:
-            try:
-                with Image.open(path) as image:
-                    image.thumbnail(size, Image.LANCZOS)
-                    self._thumbnail = image.copy()
-            except (OSError, ValueError, Image.DecompressionBombError) as exc:
-                self._error = str(exc)
-
-        self._thumbnail: Optional[Image.Image] = None
-        self._error = ""
-        self._loader = threading.Thread(target=read_image, daemon=True)
-        self._loader.start()
-        self._timer = self.after(40, self._display)
-
-    def _display(self) -> None:
-        if self._loader and self._loader.is_alive():
-            self._timer = self.after(40, self._display)
-            return
-        self._timer = None
-        if self._thumbnail is None:
-            self.preview.configure(image="", text=f"截图读取失败\n{self._error}",
-                                   wraplength=self.preview.winfo_width())
-            self.save.configure(state="disabled")
-            return
-        self._photo = ImageTk.PhotoImage(self._thumbnail, master=self)
-        self._thumbnail = None
-        self.preview.configure(image=self._photo, text="")
-        self.save.configure(state="normal")
-
-    def _save(self) -> None:
-        """另存原始 PNG，预览缩放不影响导出分辨率。"""
-        source = self.current.path
-        target = filedialog.asksaveasfilename(parent=self, title="另存选中图片", initialfile=source.name,
-                                             defaultextension=".png", filetypes=[("PNG 图片", "*.png")])
-        if target:
-            try:
-                shutil.copyfile(source, target)
-            except shutil.SameFileError:
-                return
-            except OSError as exc:
-                messagebox.showerror("另存失败", str(exc), parent=self)
-
-    def destroy(self) -> None:
-        """关窗时撤销未执行的预览回调。"""
-        if self._timer:
-            self.after_cancel(self._timer)
-        super().destroy()
 
 
 if __name__ == "__main__":

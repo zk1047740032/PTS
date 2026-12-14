@@ -8,6 +8,8 @@ DFB 是 RS-485 串口控制，不继承 VisaInstrument；频谱仪走 VISA。
 双并行控制线程（温度+电流）+ 主细扫循环。
 """
 
+from __future__ import annotations
+
 import os
 import re
 import csv
@@ -16,6 +18,7 @@ import math
 import queue
 import functools
 import threading
+from typing import Callable, List, Optional
 import numpy as np
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -36,6 +39,7 @@ from core import (
     write_xy_csv,
 )
 from core.config import CFG
+from path_a.peak_preview import PeakPreview, PeakScreenshot
 from utils.theme import (COLOR_SUCCESS, COLOR_WHITE, COLOR_LOG_ERROR, COLOR_WARNING,
                          FONT_FAMILY, FONT_SIZE_BODY, COLOR_BG)
 
@@ -721,6 +725,8 @@ class SingleFrequencyGUI(BaseTestGUI):
         self.temperature_cycle_count = 0
         self.sweep_count = 0
         self.peak_count = 0
+        self.on_peak_preview: Optional[Callable[[str, List[PeakScreenshot]], None]] = None
+        self._preview: Optional[PeakPreview] = None
 
         # 实时参数更新定时器 ID
         self._realtime_update_id = None
@@ -942,7 +948,12 @@ class SingleFrequencyGUI(BaseTestGUI):
             if self.stop_flag.is_set():
                 raise KeyboardInterrupt
 
-    def start(self):
+    def start(self) -> None:
+        """启动新一轮前关闭引用旧输出目录的预览窗口。"""
+        if not (self.worker and self.worker.is_alive()) and self._preview is not None:
+            if self._preview.winfo_exists():
+                self._preview.destroy()
+            self._preview = None
         self._save_params()
         self.start_worker(self._run)
 
@@ -1028,9 +1039,22 @@ class SingleFrequencyGUI(BaseTestGUI):
         return False
 
     # —— 主流程 ——
-    def _run(self):
+    def _show_peak_results(self, title: str, images: List[PeakScreenshot]) -> None:
+        """在主线程汇总本轮截图，一键测试交给平台显示以免随子窗口关闭。"""
+        if self.on_peak_preview is not None and self._one_click_test:
+            self.on_peak_preview(title, images)
+        else:
+            self._preview = PeakPreview(self.root, title, images)
+
+    def _run(self) -> None:
         # 根据当前选择的测试类型选择参数集
-        p = self.params_1um if self.test_type_var.get() == "1μm" else self.params_1_5um
+        test_type = self.test_type_var.get()
+        p = self.params_1um if test_type == "1μm" else self.params_1_5um
+        screenshots: List[PeakScreenshot] = []
+        name_counts = {}
+        result = "已停止"
+        self.peak_count = 0
+        self.update_stats()
         out_dir = os.path.abspath(str(p['输出目录']))
         os.makedirs(out_dir, exist_ok=True)
 
@@ -1238,6 +1262,7 @@ class SingleFrequencyGUI(BaseTestGUI):
                 current_time = time.time()
                 if current_time >= end_time:
                     self.log(f"[测试] 测试时长已到，结束测试")
+                    result = "测试完成"
                     self.stop_flag.set()
                     break
 
@@ -1272,13 +1297,19 @@ class SingleFrequencyGUI(BaseTestGUI):
 
                         # 保存数据，包含温度和电流信息
                         tag = f"T{temp_str}C_I{cur_str}mA"
-                        tag2 = f"fine_{tag}_{int(center/1e6)}MHz"
+                        # 同一工况可能在多轮扫频中重复命中，保留每次的曲线、图片和峰值表。
+                        base = f"fine_{tag}_{int(center/1e6)}MHz"
+                        name_counts[base] = name_counts.get(base, 0) + 1
+                        tag2 = base if name_counts[base] == 1 else f"{base}_{name_counts[base]:02d}"
                         rbw_used = sa.last_rbw_hz if getattr(sa, 'last_rbw_hz', None) else CFG.single_freq.rbw_khz * 1e3
-                        csvp, pngp, peakcsv = fine_peak.save_csv_png(x, y, peaks, out_dir, tag2, rbw_hz=rbw_used)
+                        _, pngp, _ = fine_peak.save_csv_png(x, y, peaks, out_dir, tag2, rbw_hz=rbw_used)
+                        freq, power, _ = max(peaks, key=lambda peak: peak[1])
+                        label = f"{len(screenshots) + 1:02d}  {freq / 1e6:.2f} MHz"
+                        screenshots.append(PeakScreenshot(pathlib.Path(pngp), label, freq, power))
                         self.log(f"[细扫] 命中异常峰，保存：{tag2}.csv/.png/_peaks.csv")
 
                         # 出峰次数统计
-                        self.peak_count += 1
+                        self.peak_count = len(screenshots)
                         self.log(f"[统计] 出峰次数: {self.peak_count}")
                         self.update_stats()
                         break
@@ -1296,13 +1327,13 @@ class SingleFrequencyGUI(BaseTestGUI):
 
         except StopIteration as stop_reason:
             self.log(f'[终止] {stop_reason}')
-            self.root.after(0, lambda: messagebox.showinfo('终止', str(stop_reason)))
+            self.root.after(0, messagebox.showinfo, '终止', str(stop_reason))
         except KeyboardInterrupt:
             self.log('[停止] 用户终止。')
             self.root.after(0, lambda: messagebox.showinfo('已停止', '已根据请求停止扫描。'))
         except Exception as e:
+            result = "测试失败"
             self.log(f'[错误] 测试失败：{e}')
-            self.root.after(0, lambda err=str(e): self.log('错误', err))
         finally:
             # 先停止实时参数刷新后台线程，避免与恢复/关闭操作抢串口
             try:
@@ -1343,9 +1374,12 @@ class SingleFrequencyGUI(BaseTestGUI):
 
                 if wl0 is not None or cur0 is not None or temp0 is not None:
                     self.log("[恢复] 设备已恢复到初始状态")
+            except KeyboardInterrupt:
+                self.log("[警告] 波长稳定等待已中止，未确认初始状态恢复完成")
             except Exception as e:
                 self.log(f"[警告] 恢复初始状态时出错: {e}")
             finally:
+                self.stop_flag.set()
                 try:
                     sa.close()
                 except Exception:
@@ -1358,6 +1392,8 @@ class SingleFrequencyGUI(BaseTestGUI):
                 for key in self.realtime_labels:
                     self.realtime_labels[key].config(text="--")
 
+            if screenshots:
+                self.root.after(0, self._show_peak_results, f"单频 · {test_type} · {result}", screenshots)
             # 一键测试模式：自动关闭窗口，触发进程退出
             self.auto_close(CFG.timing.auto_close_long_ms)
 
