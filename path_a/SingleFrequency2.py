@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import shutil
 import struct
 import sys
 import threading
@@ -12,11 +13,12 @@ import tkinter as tk
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
+from PIL import Image, ImageTk
 from serial.tools import list_ports
 
 if __package__ in (None, ""):
@@ -60,13 +62,52 @@ class ScanSettings:
     current_hold: float = 3
     timeout: float = 300
     guard: int = 10
-    threshold: float = 3
+    threshold: float = CFG.single_freq.peak_threshold_db
     prominence: float = 5
+    protection: int = 2
 
     @property
     def mode(self) -> str:
         """返回本次测试模式。"""
         return "粗扫" if len(self.currents) == 1 else "细扫"
+
+
+class LocalPeakDetector(PeakDetector):
+    """单频2按每段迹线的局部背景判峰，沿用原单频的结果保存格式。"""
+
+    def __init__(self, settings: ScanSettings, log: Log = print) -> None:
+        super().__init__(settings.threshold, settings.prominence, settings.guard, log)
+        if self.guard < 1 or settings.protection < 0:
+            raise ValueError("邻域点数须为正整数，保护点数须为非负整数")
+        self.protection = settings.protection
+        self.side_points = self.guard + self.protection
+
+    def find(self, x: np.ndarray, y_dbm: np.ndarray) -> List[Tuple[float, float, float]]:
+        """返回各峰的频率、功率和局部底噪。仅在两侧均有完整参考窗口时判峰。"""
+        peaks = []
+        radius = self.side_points
+        skip = self.protection
+        narrow = max(1, self.guard // 2)
+        # 显著性仍按原算法比较左右邻域均值，保护点只从底噪样本中排除。
+        span = self.guard + 2
+        for i in range(radius, len(y_dbm) - radius):
+            power = float(y_dbm[i])
+            if any(power <= y_dbm[i - j] or power <= y_dbm[i + j] for j in range(1, narrow + 1)):
+                continue
+            left_mean = float(np.mean(y_dbm[max(0, i - span):i]))
+            right_mean = float(np.mean(y_dbm[i + 1:i + span + 1]))
+            if power - max(left_mean, right_mean) < self.prom_db:
+                continue
+
+            left = y_dbm[i - radius:i - skip]
+            right = y_dbm[i + skip + 1:i + radius + 1]
+            noise = float((np.median(left) + np.median(right)) / 2)
+            if power - noise >= self.thresh_db:
+                freq = float(x[i])
+                peaks.append((freq, power, noise))
+                self.log(f"[峰值检测] 检测到峰值 {freq / 1e9:.4f} GHz，功率 {power:.2f} dBm，"
+                         f"局部底噪 {noise:.2f} dBm，高出 {power - noise:.2f} dB")
+        return peaks
 
 
 @dataclass(frozen=True)
@@ -187,14 +228,15 @@ class FullSpanAnalyzer(SingleFrequency):
         if not self.query(":TRACe:MODE?").strip().upper().startswith("MAX"):
             raise OSError("频谱仪未进入最大保持")
 
-    def finish_segment(self, guard: int) -> Tuple[np.ndarray, np.ndarray]:
+    def finish_segment(self, side_points: int) -> Tuple[np.ndarray, np.ndarray]:
         """冻结本段并读取真实迹线，拒绝空值、点数错误或无效功率。"""
         self.write(":INITiate:CONTinuous OFF")
         self._sync()
         count = int(float(self.query(self.CMD["sweep_points?"].strip())))
         values = np.asarray(self.sa.query_ascii_values(self.CMD["trace_data"].strip()), dtype=float)
-        if values.size != count or count < 2 * guard + 1:
-            raise ValueError(f"迹线点数异常，仪器 {count} 点，读取 {values.size} 点，邻域 {guard} 点")
+        if values.size != count or count < 2 * side_points + 1:
+            raise ValueError(f"迹线点数异常，仪器 {count} 点，读取 {values.size} 点，"
+                             f"按邻域和保护点设置至少需要 {2 * side_points + 1} 点")
         if not np.isfinite(values).all() or (np.abs(values) >= 1e30).any():
             raise ValueError("频谱仪返回无效功率数据")
         return np.linspace(0, STOP_HZ, count), values
@@ -214,6 +256,16 @@ class ScanStopped(Exception):
     """用户请求结束当前测试。"""
 
 
+@dataclass(frozen=True)
+class PeakScreenshot:
+    """一段已保存的出峰截图及图中标注的主峰。"""
+
+    path: Path
+    segment: str
+    frequency_hz: float
+    power_dbm: float
+
+
 class ScanRunner:
     """按顺序控制两台设备，单个工作线程负责全部读写和收尾。"""
 
@@ -229,13 +281,18 @@ class ScanRunner:
         self.update = update
         self.laser = laser or ScanLaser(settings.port, log_func=log)
         self.analyzer = analyzer or FullSpanAnalyzer(settings.ip, CFG.single_freq.sa_timeout_s, log)
-        self.detector = PeakDetector(settings.threshold, settings.prominence, settings.guard, log)
+        self.detector = LocalPeakDetector(settings, log)
         self.steps = scan_steps(settings.currents)
         self.temperatures: Tuple[int, ...] = ()
-        self.hits = 0
+        self.screenshots: List[PeakScreenshot] = []
         self.stage = "连接设备"
         self.paused_seconds = 0.0
         self.output = os.path.join(settings.output, settings.mode, datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+
+    @property
+    def hits(self) -> int:
+        """同段有多个峰时只保存一张图，计一次出峰。"""
+        return len(self.screenshots)
 
     def _checkpoint(self) -> float:
         """处理暂停和停止，返回扣除暂停时长的单调时间。"""
@@ -321,7 +378,7 @@ class ScanRunner:
         state = self._wait_for_target(step)
         self._checkpoint()
         self.update(state="读取迹线", remaining="—")
-        x, y = self.analyzer.finish_segment(cfg.guard)
+        x, y = self.analyzer.finish_segment(self.detector.side_points)
         self._checkpoint()
         peaks = self.detector.find(x, y)
         self._checkpoint()
@@ -329,8 +386,9 @@ class ScanRunner:
             name = (f"{number:02d}_{step.direction}_I{state['actual_current']:.0f}mA"
                     f"_T{state['grating_temp']:.3f}C")
             self.update(state="保存出峰数据")
-            self.detector.save_csv_png(x, y, peaks, self.output, name, rbw_hz=RBW_HZ)
-            self.hits += 1
+            _, png, _ = self.detector.save_csv_png(x, y, peaks, self.output, name, rbw_hz=RBW_HZ)
+            freq, power, _ = max(peaks, key=lambda peak: peak[1])
+            self.screenshots.append(PeakScreenshot(Path(png), f"{number:02d}  {step.direction}", freq, power))
             self.log(f"检测到 {len(peaks)} 个峰，已保存 {name} 的曲线、峰值表和图片")
         else:
             self.log(f"{self.stage} 未出峰")
@@ -591,8 +649,10 @@ class SingleFrequency2GUI(BaseTestGUI):
         peaks, _ = self._section(self.options, "峰值检测")
         peaks.pack(fill="x", pady=(dpix(10), 0))
         self._field_row(peaks, [
-            ("guard", "邻域点数", "10"), ("threshold", "峰值阈值 (dB)", "3"),
-            ("prominence", "邻域显著性 (dB)", "5"),
+            ("guard", "邻域点数", str(ScanSettings.guard)),
+            ("protection", "保护点数", str(ScanSettings.protection)),
+            ("threshold", "阈值 (dB)", f"{CFG.single_freq.peak_threshold_db:g}"),
+            ("prominence", "显著性 (dB)", f"{ScanSettings.prominence:g}"),
         ])
 
     def _resize_options(self, event: tk.Event) -> None:
@@ -761,12 +821,15 @@ class SingleFrequency2GUI(BaseTestGUI):
         guard = number("guard", "邻域点数", True)
         if not guard.is_integer():
             raise FieldError("guard", "邻域点数必须为正整数")
+        protection = number("protection", "保护点数")
+        if not protection.is_integer():
+            raise FieldError("protection", "保护点数必须为非负整数")
         return ScanSettings(
             ip=values["ip"], port=values["port"], output=os.path.abspath(values["output"]),
             wavelengths=(waves[0], waves[1], waves[2]), currents=tuple(currents),
             temp_tol=number("temp_tol", "温度容差"), current_tol=number("current_tol", "电流容差"),
             temp_hold=number("temp_hold", "温度保持时间"), current_hold=number("current_hold", "电流保持时间"),
-            timeout=number("timeout", "到位超时时间", True), guard=int(guard),
+            timeout=number("timeout", "到位超时时间", True), guard=int(guard), protection=int(protection),
             threshold=number("threshold", "峰值阈值"), prominence=number("prominence", "邻域显著性"),
         )
 
@@ -915,7 +978,7 @@ class SingleFrequency2GUI(BaseTestGUI):
         self.progress.place_forget()
         self.log(f"开始{settings.mode}，共 {len(runner.steps)} 段")
         self.start_worker(lambda: self._execute(runner))
-        self.root.after(100, self._watch_worker)
+        self.root.after(100, self._watch_worker, runner)
 
     def _execute(self, runner: ScanRunner) -> None:
         try:
@@ -930,13 +993,17 @@ class SingleFrequency2GUI(BaseTestGUI):
         self.log(f"{runner.settings.mode}{result}，出峰 {runner.hits} 次")
         self._update(state=result, remaining="—")
 
-    def _watch_worker(self) -> None:
+    def _watch_worker(self, runner: Optional[ScanRunner] = None) -> None:
+        """扫描线程释放设备后，在主线程集中显示本轮已保存的截图。"""
         if self.worker and self.worker.is_alive():
-            self.root.after(100, self._watch_worker)
+            self.root.after(100, self._watch_worker, runner)
         elif self.closing:
             self.close()
         else:
             self._set_busy(False)
+            if runner is not None and runner.screenshots:
+                title = f"单频2 · {runner.settings.mode}{self.labels['state'].get()}"
+                PeakPreview(self, title, runner.screenshots)
 
     def _toggle_pause(self) -> None:
         if self.pause_flag.is_set():
@@ -973,6 +1040,129 @@ class SingleFrequency2GUI(BaseTestGUI):
         """关窗时释放尚未交给扫描线程的手动连接。"""
         self._disconnect("ip")
         self._disconnect("port")
+
+
+class PeakPreview(tk.Toplevel):
+    """按扫描段切换本轮截图，后台按预览区大小加载当前选中图片。"""
+
+    def __init__(self, app: SingleFrequency2GUI, title: str, images: List[PeakScreenshot]) -> None:
+        super().__init__(app.root, bg=COLOR_BG)
+        self.images = images
+        self.title(f"{title} · 出峰截图（{len(images)} 张）")
+        self.transient(app.root)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        width, height = min(dpix(1080), int(sw * 0.94)), min(dpix(590), int(sh * 0.85))
+        self.geometry(f"{width}x{height}+{(sw - width) // 2}+{(sh - height) // 2}")
+        self.minsize(min(width, dpix(720)), min(height, dpix(360)))
+        self.rowconfigure(0, weight=1)
+        self.columnconfigure(1, weight=1)
+        self._timer: Optional[str] = None
+        self._loader: Optional[threading.Thread] = None
+        self._photo: Optional[ImageTk.PhotoImage] = None
+
+        left, header = app._section(self, "出峰截图")
+        left.grid(row=0, column=0, sticky="ns", padx=dpix(12), pady=dpix(12))
+        tk.Label(header, text=f"{len(images)} 张", bg=COLOR_WHITE, fg=COLOR_TEXT_SECONDARY,
+                 font=SMALL).pack(side="right")
+        self.listbox = tk.Listbox(left, width=18, height=1, font=BODY, exportselection=False,
+                                  activestyle="none", bd=0, highlightthickness=0, fg=COLOR_TEXT_PRIMARY,
+                                  bg=COLOR_WHITE, selectbackground=COLOR_ACCENT, selectforeground=COLOR_WHITE)
+        self.listbox.pack(fill="both", expand=True)
+        for item in images:
+            self.listbox.insert("end", item.segment)
+        self.listbox.selection_set(0)
+        self.listbox.bind("<<ListboxSelect>>", self._select)
+
+        right, header = app._section(self, "频谱预览")
+        right.grid(row=0, column=1, sticky="nsew", padx=(0, dpix(12)), pady=dpix(12))
+        self.peak = tk.Label(header, bg=COLOR_WHITE, fg=COLOR_ACCENT_HOVER, font=BODY)
+        self.peak.pack(side="right")
+        footer = tk.Frame(right, bg=COLOR_WHITE)
+        footer.pack(side="bottom", fill="x", pady=(dpix(8), 0))
+        app._button(footer, "关闭", self.destroy).pack(side="right")
+        self.save = app._button(footer, "另存选中图片", self._save)
+        self.save.pack(side="right", padx=dpix(8))
+        self.filename = tk.Label(footer, bg=COLOR_WHITE, fg=COLOR_TEXT_SECONDARY, font=SMALL, anchor="w")
+        self.filename.pack(fill="x", expand=True)
+        self.preview = tk.Label(right, width=1, height=1, bg=COLOR_WHITE, fg=COLOR_TEXT_SECONDARY, bd=0)
+        self.preview.pack(fill="both", expand=True)
+        self.preview.bind("<Configure>", self._schedule)
+        self.bind("<Escape>", lambda _: self.destroy())
+        self._select()
+        self.listbox.focus_set()
+
+    def _select(self, event: Optional[tk.Event] = None) -> None:
+        indices = self.listbox.curselection()
+        if not indices:
+            return
+        self.current = self.images[indices[0]]
+        self.filename.configure(text=self.current.path.name)
+        self.peak.configure(text=f"主峰  {self.current.frequency_hz / 1e6:.2f} MHz   ·   "
+                                 f"{self.current.power_dbm:.2f} dBm")
+        self.preview.configure(image="", text="正在加载截图…")
+        self.save.configure(state="disabled")
+        self._schedule()
+
+    def _schedule(self, event: Optional[tk.Event] = None) -> None:
+        """合并连续切图和缩放事件，避免同一窗口并发解码多张大图。"""
+        if self._timer:
+            self.after_cancel(self._timer)
+        self._timer = self.after(100, self._load)
+
+    def _load(self) -> None:
+        if self._loader and self._loader.is_alive():
+            self._timer = self.after(40, self._load)
+            return
+        path = self.current.path
+        size = (self.preview.winfo_width(), self.preview.winfo_height())
+
+        def read_image() -> None:
+            try:
+                with Image.open(path) as image:
+                    image.thumbnail(size, Image.LANCZOS)
+                    self._thumbnail = image.copy()
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                self._error = str(exc)
+
+        self._thumbnail: Optional[Image.Image] = None
+        self._error = ""
+        self._loader = threading.Thread(target=read_image, daemon=True)
+        self._loader.start()
+        self._timer = self.after(40, self._display)
+
+    def _display(self) -> None:
+        if self._loader and self._loader.is_alive():
+            self._timer = self.after(40, self._display)
+            return
+        self._timer = None
+        if self._thumbnail is None:
+            self.preview.configure(image="", text=f"截图读取失败\n{self._error}",
+                                   wraplength=self.preview.winfo_width())
+            self.save.configure(state="disabled")
+            return
+        self._photo = ImageTk.PhotoImage(self._thumbnail, master=self)
+        self._thumbnail = None
+        self.preview.configure(image=self._photo, text="")
+        self.save.configure(state="normal")
+
+    def _save(self) -> None:
+        """另存原始 PNG，预览缩放不影响导出分辨率。"""
+        source = self.current.path
+        target = filedialog.asksaveasfilename(parent=self, title="另存选中图片", initialfile=source.name,
+                                             defaultextension=".png", filetypes=[("PNG 图片", "*.png")])
+        if target:
+            try:
+                shutil.copyfile(source, target)
+            except shutil.SameFileError:
+                return
+            except OSError as exc:
+                messagebox.showerror("另存失败", str(exc), parent=self)
+
+    def destroy(self) -> None:
+        """关窗时撤销未执行的预览回调。"""
+        if self._timer:
+            self.after_cancel(self._timer)
+        super().destroy()
 
 
 if __name__ == "__main__":

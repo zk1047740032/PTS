@@ -529,7 +529,7 @@ class SingleFrequency(VisaInstrument):
 
 
 class PeakDetector:
-    def __init__(self, thresh_db=1.0, prom_db=1.0, guard=10, log_func=print):
+    def __init__(self, thresh_db=CFG.single_freq.peak_threshold_db, prom_db=1.0, guard=10, log_func=print):
         self.thresh_db = float(thresh_db)
         self.prom_db = float(prom_db)
         self.guard = int(guard)
@@ -570,7 +570,7 @@ class PeakDetector:
             if (
                 is_local_max and
                 (y - local_noise >= self.thresh_db) and
-                (y - max(left_mean, right_mean) >= self.prom_db * 0.8)
+                (y - max(left_mean, right_mean) >= self.prom_db)
             ):
                 peaks.append((float(x[i]), y, local_noise))
                 self.log(f"[峰值检测] 检测到峰值: {x[i]/1e9:.3f} GHz, 功率: {y:.2f} dBm")
@@ -696,7 +696,7 @@ class SingleFrequencyGUI(BaseTestGUI):
 
             # 扫描参数
             '邻域点数': 10,
-            '峰值阈值(dB)': 3.0,
+            '峰值阈值(dB)': CFG.single_freq.peak_threshold_db,
             '邻域显著性(dB)': 5.0,
         }
 

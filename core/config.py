@@ -218,7 +218,7 @@ class SingleFrequencyParams:
     avg_count:          int   = 2
     sweep_time_s:       float = 1.0
     fine_repeat_count:  int   = 2
-    peak_threshold_db:  float = 3.0
+    peak_threshold_db:  float = 10.0
     peak_prominence_db: float = 5.0
     peak_guard_points:  int   = 10
 
