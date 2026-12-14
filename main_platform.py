@@ -50,12 +50,14 @@ _BASE_NETWORK_H     = 380    # 网络配置窗口高度
 # ==========================================
 # 模块注册表 —— 新部门只需改这里 + MODULE_MAP + MODULE_GROUPS
 # ==========================================
+MANUAL_ONLY = "MANUAL_ONLY"
 MODULE_REGISTRY = {
     "Rin_FSV3004":    ("path_a.Rin_FSV3004",    "RinGUI"),
     "线宽_FSV3004":   ("path_a.LineWidth_FSV3004", "LineWidth_FSV3004_GUI"),
     "时域":           ("path_a.TimeDomain",      "TimeDomainGUI"),
     "信噪比":         ("path_a.SpectrumSNR",     "SpectrumSNRGUI"),
     "单频":           ("path_a.SingleFrequency", "SingleFrequencyGUI"),
+    "单频2":          ("path_a.SingleFrequency2", "SingleFrequency2GUI"),
     "功率":           ("path_b.Power",           "PowerGUI"),
     "PZT调制":        ("path_a.WaveLength",      "WaveLengthTestGUI"),
     "相噪":           ("path_a.PhaseNoise",      "PhaseNoiseGUI"),
@@ -116,7 +118,7 @@ def run_module_process(module_name, start_method, msg_queue, cmd_queue, one_clic
         app_instance._one_click_test = one_click_test
 
         try:
-            app_instance.root.title(f"{module_name} [就绪]")
+            app_instance.root.title(module_name if start_method == MANUAL_ONLY else f"{module_name} [就绪]")
         except:
             pass
 
@@ -159,28 +161,19 @@ def run_module_process(module_name, start_method, msg_queue, cmd_queue, one_clic
                 # 非阻塞获取命令
                 while not cmd_queue.empty():
                     cmd = cmd_queue.get_nowait()
-                    if cmd == "START":
+                    if cmd == "CLOSE" and start_method == MANUAL_ONLY:
+                        # 交给模块停止采集并释放设备，不再轮询。
+                        app_instance.close()
+                        return
+                    if cmd == "START" and start_method != MANUAL_ONLY:
                         # 收到主进程的开始命令
                         trigger_test()
             except Empty:
                 pass
-            finally:
-                # 每 200ms 检查一次
-                app_instance.root.after(200, check_command_queue)
+            app_instance.root.after(200, check_command_queue)
 
         # 启动监听循环
         app_instance.root.after(200, check_command_queue)
-
-        # 如果启动时就要求立即测试 (Auto Start)
-        if start_method and start_method != "MANUAL_ONLY": 
-            # 这里的逻辑稍微调整：如果传入了 start_method，说明是"一键测试"启动的
-            # 但为了统一逻辑，建议"一键测试"也通过队列发送 START，或者保留这里的延迟启动
-            # 此处保留延迟启动以兼容直接新开进程的情况
-            pass 
-            # 注意：我在主类中修改了逻辑，如果是"一键测试"启动，会在start后立即发消息
-            # 所以这里不需要自动运行，完全依赖 check_command_queue 即可
-            # 或者保留 1秒后的自动运行也可以，看你喜好。
-            # 为了防止重复，这里我们移除自动运行，全部由主进程发指令控制（更稳健）。
 
         app_instance.root.mainloop()
 
@@ -200,6 +193,7 @@ MODULE_MAP = {
     "时域": {"start_method": "start_test", "group": "ch2"},
     "信噪比": {"start_method": "start_test", "group": "ch3"},
     "单频": {"start_method": "start", "group": "ch3"},
+    "单频2": {"start_method": MANUAL_ONLY, "group": "ch3"},
     "种子光(一键测试)": {"start_method": "start_seedlight", "group": "ch3"},
     "功率": {"start_method": "start_collect", "group": "path_b"},
     "PZT调制": {"start_method": "start_test", "group": "ch1"},
@@ -653,6 +647,10 @@ class IntegratedPlatform:
         if not is_checked:
             # 取消勾选，关闭进程（如果已打开）
             if module_name in self.processes and self.processes[module_name].is_alive():
+                if MODULE_MAP[module_name]["start_method"] == MANUAL_ONLY:
+                    self.cmd_queues[module_name].put("CLOSE")
+                    self.log(module_name, "正在停止测试并关闭窗口")
+                    return
                 # 发送终止信号或直接Terminate
                 self.processes[module_name].terminate()
                 self.log(module_name, "用户取消勾选，窗口关闭")
@@ -959,6 +957,15 @@ class IntegratedPlatform:
         if not selected:
             messagebox.showwarning("提示", "请先勾选测试项")
             return
+
+        manual = [name for name in selected if MODULE_MAP[name]["start_method"] == MANUAL_ONLY]
+        if manual:
+            hint = f"{'、'.join(manual)} 需点击「打开」后手动选择粗扫或细扫。"
+            selected = [name for name in selected if name not in manual]
+            if not selected:
+                messagebox.showinfo("手动测试", hint)
+                return
+            self.log("SYSTEM", f"一键测试已跳过手动项目。{hint}")
 
         self.btn_run.config(state="disabled", text="测试中...")
         self.log("SYSTEM", f"准备执行任务: {', '.join(selected)}")
@@ -1296,21 +1303,29 @@ class IntegratedPlatform:
 
         threading.Thread(target=_generate_task, daemon=True).start()
 
-    def on_close(self):
-        """
-        关闭应用程序
-        
-        功能:
-            - 终止所有正在运行的子进程
-            - 销毁根窗口
-            - 退出应用程序
-        """
+    def on_close(self) -> None:
+        """通知手动扫描窗口恢复设备设置，再退出主平台。"""
+        pending = []
         for name, p in self.processes.items():
-            if p.is_alive():
+            if not p.is_alive():
+                continue
+            if MODULE_MAP[name]["start_method"] == MANUAL_ONLY:
+                self.cmd_queues[name].put("CLOSE")
+                pending.append(p)
+            else:
                 p.terminate()
+
+        def finish_close() -> None:
+            if any(p.is_alive() for p in pending):
+                self.root.after(200, finish_close)
+                return
+            self.root.destroy()
+            sys.exit(0)
+
         self.optical_switch.close()
-        self.root.destroy()
-        sys.exit(0)
+        if pending:
+            self.root.withdraw()
+        finish_close()
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()

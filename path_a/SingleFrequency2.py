@@ -26,9 +26,15 @@ from core import BaseTestGUI
 from core.config import CFG
 from path_a.SingleFrequency import DFBLaserController, PeakDetector, SingleFrequency
 from utils.theme import (
-    COLOR_ACCENT, COLOR_BG, COLOR_LOG_ERROR, COLOR_SUCCESS, COLOR_WARNING,
-    COLOR_WHITE, FONT_FAMILY, FONT_SIZE_BODY, dpix,
+    COLOR_ACCENT, COLOR_ACCENT_HOVER, COLOR_BG, COLOR_ENTRY_BORDER, COLOR_LOG_ERROR,
+    COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY, COLOR_WHITE, FONT_FAMILY, FONT_SIZE_BODY, dpix,
 )
+
+BODY = (FONT_FAMILY, FONT_SIZE_BODY)
+SMALL = (FONT_FAMILY, 9)
+HEADING = (FONT_FAMILY, 11, "bold")
+LINE = "#DEE5EF"
+TINT = "#EAF1FF"
 
 
 STOP_HZ = 18_000_000_000
@@ -213,15 +219,16 @@ class ScanRunner:
 
     def __init__(
         self, settings: ScanSettings, stop: threading.Event, pause: threading.Event,
-        log: Log, update: Callable[..., None],
+        log: Log, update: Callable[..., None], *, laser: Optional[ScanLaser] = None,
+        analyzer: Optional[FullSpanAnalyzer] = None,
     ) -> None:
         self.settings = settings
         self.stop = stop
         self.pause = pause
         self.log = log
         self.update = update
-        self.laser = ScanLaser(settings.port, log_func=log)
-        self.analyzer = FullSpanAnalyzer(settings.ip, CFG.single_freq.sa_timeout_s, log)
+        self.laser = laser or ScanLaser(settings.port, log_func=log)
+        self.analyzer = analyzer or FullSpanAnalyzer(settings.ip, CFG.single_freq.sa_timeout_s, log)
         self.detector = PeakDetector(settings.threshold, settings.prominence, settings.guard, log)
         self.steps = scan_steps(settings.currents)
         self.temperatures: Tuple[int, ...] = ()
@@ -357,9 +364,10 @@ class ScanRunner:
         completed = False
         try:
             self.update(stage=self.stage, state="连接中")
-            self.laser.open()
+            if self.laser.serial is None or not self.laser.serial.is_open:
+                self.laser.open()
             self._checkpoint()
-            if not self.analyzer.connect():
+            if self.analyzer.sa is None and not self.analyzer.connect():
                 raise OSError("频谱仪连接失败")
             self._checkpoint()
             self.stage = "校验设备参数"
@@ -395,135 +403,324 @@ class ScanRunner:
                 self.laser.close()
 
 
+class FieldError(ValueError):
+    """携带对应输入框的参数校验错误。"""
+
+    def __init__(self, key: str, message: str) -> None:
+        super().__init__(message)
+        self.key = key
+
+
 class SingleFrequency2GUI(BaseTestGUI):
     """独立单频测试窗口，手动选择粗扫或细扫。"""
 
-    def __init__(self) -> None:
-        super().__init__(title="单频测试 2", geometry=f"{dpix(1120)}x{dpix(760)}")
+    def __init__(self, parent: Optional[tk.Widget] = None) -> None:
+        super().__init__(parent, title="单频2")
         self.root.configure(bg=COLOR_BG)
         self.root.option_add("*Font", (FONT_FAMILY, FONT_SIZE_BODY))
         self.pause_flag = threading.Event()
         self.closing = False
+        self.scanning = False
+        self.analyzer: Optional[FullSpanAnalyzer] = None
+        self.laser: Optional[ScanLaser] = None
+        self.connect_buttons: Dict[str, tk.Button] = {}
         self.fields: Dict[str, ttk.Entry] = {}
         self.labels: Dict[str, tk.StringVar] = {}
-        self._build_controls()
-        self._build_status()
+        self._configure_styles()
+        self._build_header()
+        body = tk.Frame(self.root, bg=COLOR_BG)
+        body.pack(fill="both", expand=True, padx=dpix(16), pady=dpix(14))
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(1, weight=1, minsize=dpix(493))
+        self._build_controls(body)
+        self._build_status(body)
         self._set_busy(False)
         self.root.update_idletasks()
-        width = min(max(dpix(1100), self.root.winfo_reqwidth()), self.root.winfo_screenwidth() - 30)
-        height = min(max(dpix(710), self.options.winfo_reqheight() + dpix(94)),
-                     self.root.winfo_screenheight() - dpix(90))
+        max_width = self.root.winfo_screenwidth() - dpix(24)
+        max_height = self.root.winfo_screenheight() - dpix(88)
+        width = min(dpix(950), max_width)
+        height = min(self.options.winfo_reqheight() + self.header.winfo_reqheight() + dpix(32), max_height)
+        self.root.minsize(width, min(dpix(570), max_height))
         x = (self.root.winfo_screenwidth() - width) // 2
-        y = (self.root.winfo_screenheight() - height) // 2 - dpix(25)
-        self.root.geometry(f"{width}x{height}+{x}+{max(0, y)}")
-        self.root.protocol("WM_DELETE_WINDOW", self._close)
+        y = max(0, (self.root.winfo_screenheight() - height) // 2 - dpix(25))
+        self.root.geometry(f"{width}x{height}+{x}+{y}")
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
 
-    def _build_controls(self) -> None:
-        left = ttk.Frame(self.root, padding=dpix(10))
-        left.pack(side="left", fill="y")
-        buttons = ttk.Frame(left)
-        buttons.pack(side="bottom", fill="x", pady=(8, 0))
-        self.coarse = tk.Button(buttons, text="粗扫", bg=COLOR_SUCCESS, fg=COLOR_WHITE,
-                                command=lambda: self._start(False))
-        self.fine = tk.Button(buttons, text="细扫", bg=COLOR_ACCENT, fg=COLOR_WHITE,
-                              command=lambda: self._start(True))
-        self.pause = tk.Button(buttons, text="暂停", bg=COLOR_WARNING, command=self._toggle_pause)
-        self.stop = tk.Button(buttons, text="停止测试", bg=COLOR_LOG_ERROR, fg=COLOR_WHITE,
-                              command=self._stop)
+    def _configure_styles(self) -> None:
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        for widget in ("TEntry", "TCombobox"):
+            padding_x = 3 if widget == "TCombobox" else 7
+            style.configure(widget, padding=(dpix(padding_x), dpix(4)), bordercolor=COLOR_ENTRY_BORDER,
+                            lightcolor=COLOR_WHITE, darkcolor=COLOR_WHITE, foreground=COLOR_TEXT_PRIMARY,
+                            fieldbackground=COLOR_WHITE, arrowsize=dpix(14))
+            style.map(widget, bordercolor=[("invalid", COLOR_LOG_ERROR), ("focus", COLOR_ACCENT)],
+                      fieldbackground=[("disabled", COLOR_BG)],
+                      foreground=[("disabled", COLOR_TEXT_SECONDARY)])
+        style.configure("Vertical.TScrollbar", gripcount=0, arrowsize=dpix(12),
+                        troughcolor=COLOR_WHITE, background=COLOR_ENTRY_BORDER, borderwidth=0)
+
+    def _build_header(self) -> None:
+        self.header = tk.Frame(self.root, bg=COLOR_WHITE, padx=dpix(18), pady=dpix(13))
+        self.header.pack(fill="x")
+        tk.Frame(self.root, bg=LINE, height=1).pack(fill="x")
+        tk.Label(self.header, text="单频2", bg=COLOR_WHITE, fg=COLOR_TEXT_PRIMARY,
+                 font=(FONT_FAMILY, 16, "bold")).pack(side="left")
+        tk.Frame(self.header, width=1, bg=LINE, height=dpix(20)).pack(side="left", padx=dpix(14))
+        tk.Label(self.header, text="0–18 GHz    ·    RBW 100 kHz    ·    最大保持",
+                 fg=COLOR_TEXT_SECONDARY, bg=COLOR_WHITE).pack(side="left")
+
+        actions = tk.Frame(self.header, bg=COLOR_WHITE)
+        actions.pack(side="right")
+        self.state_badge = tk.Label(actions, bg=COLOR_WHITE, font=(FONT_FAMILY, 10, "bold"))
+        self.state_badge.pack(side="left", padx=(0, dpix(14)))
+        self.coarse = self._button(actions, "粗扫", lambda: self._start(False))
+        self.fine = self._button(actions, "细扫", lambda: self._start(True))
+        self.pause = self._button(actions, "暂停", self._toggle_pause)
+        self.stop = self._button(actions, "停止测试", self._stop)
         for button in (self.coarse, self.fine, self.pause, self.stop):
-            button.pack(side="left", fill="x", expand=True, padx=2, ipady=3)
+            button.configure(width=8, pady=dpix(7), font=(FONT_FAMILY, 10, "bold"))
+            button.pack(side="left", padx=(dpix(7), 0))
 
-        canvas = tk.Canvas(left, width=dpix(380), highlightthickness=0, bg=COLOR_BG)
-        scroll = ttk.Scrollbar(left, orient="vertical", command=canvas.yview)
-        canvas.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        canvas.pack(fill="both", expand=True)
-        self.options = ttk.Frame(canvas)
-        window = canvas.create_window(0, 0, window=self.options, anchor="nw")
-        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
-        self.options.bind("<Configure>", lambda event: canvas.configure(scrollregion=canvas.bbox("all")))
+    @staticmethod
+    def _button(parent: tk.Widget, text: str, command: Callable[[], None]) -> tk.Button:
+        """创建键盘可操作的平面按钮。"""
+        return tk.Button(parent, text=text, command=command, bg=TINT, fg=COLOR_ACCENT_HOVER,
+                         activebackground="#DCE9FF", activeforeground=COLOR_ACCENT_HOVER,
+                         disabledforeground="#8591A3", relief="flat", bd=0, cursor="hand2",
+                         padx=dpix(10), pady=dpix(3), font=SMALL)
 
-        def group(title: str) -> ttk.LabelFrame:
-            """创建一个左侧参数分组。"""
-            frame = ttk.LabelFrame(self.options, text=title, padding=(8, 4))
-            frame.pack(fill="x", pady=(0, 6))
-            frame.columnconfigure(1, weight=1)
-            return frame
+    @staticmethod
+    def _section(parent: tk.Widget, title: str) -> Tuple[tk.Frame, tk.Frame]:
+        """创建白底分区及标题行，标题右侧可放单位或操作。"""
+        card = tk.Frame(parent, bg=COLOR_WHITE, highlightbackground=LINE, highlightthickness=1,
+                        padx=dpix(15), pady=dpix(11))
+        header = tk.Frame(card, bg=COLOR_WHITE)
+        header.pack(fill="x", pady=(0, dpix(8)))
+        tk.Frame(header, width=dpix(3), height=dpix(14), bg=COLOR_ACCENT).pack(
+            side="left", padx=(0, dpix(7)))
+        tk.Label(header, text=title, font=HEADING, fg=COLOR_TEXT_PRIMARY,
+                 bg=COLOR_WHITE, pady=0).pack(side="left")
+        return card, header
 
-        def field(frame: ttk.LabelFrame, key: str, label: str, value: str = "") -> None:
-            """在给定分组内添加一行参数。"""
-            row = frame.grid_size()[1]
-            ttk.Label(frame, text=label, width=21).grid(row=row, column=0, sticky="w", pady=2)
+    def _field_row(
+        self, parent: tk.Widget, fields: List[Tuple[str, str, str]], *, columns: Optional[int] = None,
+    ) -> None:
+        """紧凑排列输入框，保持时间与对应的温度、电流容差上下对齐。"""
+        row = tk.Frame(parent, bg=COLOR_WHITE)
+        row.pack(fill="x")
+        for column in range(columns or len(fields)):
+            row.columnconfigure(2 * column, weight=1, uniform="fields")
+            if column:
+                row.columnconfigure(2 * column - 1, minsize=dpix(9))
+        for column, (key, label, value) in enumerate(fields):
+            cell = tk.Frame(row, bg=COLOR_WHITE)
+            cell.grid(row=0, column=2 * column, sticky="ew")
+            cell.columnconfigure(0, weight=1)
+            color = COLOR_TEXT_SECONDARY
+            if key == "coarse" or key.startswith("fine"):
+                color = "#117D68" if key == "coarse" else COLOR_ACCENT_HOVER
+            tk.Label(cell, text=label, bg=COLOR_WHITE, fg=color,
+                     font=SMALL, padx=0, pady=0).grid(row=0, column=0, sticky="w", pady=(0, dpix(4)))
             if key == "port":
-                entry = ttk.Combobox(frame, width=10)
+                entry = ttk.Combobox(cell, width=1, font=BODY)
+                self.refresh = self._button(cell, "刷新", self._refresh_ports)
+                self.refresh.configure(padx=dpix(2))
+                self.refresh.grid(row=1, column=1, padx=(dpix(4), 0), sticky="ns")
             else:
-                entry = ttk.Entry(frame, width=12)
+                entry = ttk.Entry(cell, width=1, font=BODY)
+            if key in ("ip", "port"):
+                button = self._button(cell, "连接", lambda k=key: self._toggle_connection(k))
+                button.grid(row=1, column=2 if key == "port" else 1, padx=(dpix(4), 0), sticky="ns")
+                self.connect_buttons[key] = button
+            if key == "output":
+                self.browse = self._button(cell, "浏览", lambda: self.browse_dir(self.fields["output"]))
+                self.browse.grid(row=1, column=1, padx=(dpix(6), 0), sticky="ns")
             entry.insert(0, value)
-            span = 1 if key in ("port", "output") else 2
-            entry.grid(row=row, column=1, columnspan=span, sticky="ew", pady=2)
+            entry.grid(row=1, column=0, sticky="ew")
+            entry.bind("<FocusIn>", self._reveal_field)
+            entry.bind("<KeyPress>", lambda event: event.widget.state(["!invalid"]))
             self.fields[key] = entry
 
-        connection = group("连接与地址")
-        field(connection, "ip", "频谱仪 IP", CFG.network.single_freq_sa)
-        field(connection, "port", "DFB 串口", CFG.serial.port_default)
-        self.refresh = ttk.Button(connection, text="刷新", width=5, command=self._refresh_ports)
-        self.refresh.grid(row=1, column=2, padx=(4, 0))
+    def _build_controls(self, body: tk.Frame) -> None:
+        left = tk.Frame(body, bg=COLOR_BG)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, dpix(14)))
+        # 固定表单宽度，滚动条出现时由外层布局为它单独留宽。
+        self.canvas = tk.Canvas(left, width=dpix(346), height=1, highlightthickness=0, bg=COLOR_BG)
+        self.scroll = ttk.Scrollbar(left, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.scroll.set, yscrollincrement=1)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.options = tk.Frame(self.canvas, bg=COLOR_BG)
+        self.options_window = self.canvas.create_window(0, 0, window=self.options, anchor="nw")
+        self.canvas.bind("<Configure>", self._resize_options)
+        self.options.bind("<Configure>", self._resize_options)
+        self.root.bind("<MouseWheel>", self._wheel)
+
+        connection, _ = self._section(self.options, "设备与输出")
+        connection.pack(fill="x")
+        self._field_row(connection, [
+            ("ip", "频谱仪 IP", CFG.network.single_freq_sa),
+            ("port", "DFB 串口", CFG.serial.port_default),
+        ])
         self._refresh_ports()
-        field(connection, "output", "输出目录", str(CFG.dirs.root / "SingleFrequency2"))
-        self.browse = ttk.Button(connection, text="浏览", width=5,
-                                 command=lambda: self.browse_dir(self.fields["output"]))
-        self.browse.grid(row=2, column=2, padx=(4, 0))
+        tk.Frame(connection, bg=COLOR_WHITE, height=dpix(7)).pack()
+        self._field_row(connection, [("output", "输出目录", str(CFG.dirs.root / "SingleFrequency2"))])
 
-        waves = group("波长设置（nm）")
-        for index, name in enumerate(POINT_NAMES):
-            field(waves, f"wave{index}", f"{name}波长")
-        currents = group("电流设置（mA）")
-        field(currents, "coarse", "粗扫电流")
-        for i in range(1, 4):
-            field(currents, f"fine{i}", f"细扫电流 {i}")
-        stability = group("到位与保持")
-        field(stability, "temp_tol", "温度容差（°C）", "0.05")
-        field(stability, "current_tol", "电流容差（mA）", "1")
-        field(stability, "temp_hold", "温度到位后保持（s）", "3")
-        field(stability, "current_hold", "电流到位后保持（s）", "3")
-        field(stability, "timeout", "到位超时（s）", "300")
-        peaks = group("峰值检测")
-        field(peaks, "guard", "邻域点数", "10")
-        field(peaks, "threshold", "峰值阈值（dB）", "3")
-        field(peaks, "prominence", "邻域显著性（dB）", "5")
-        self.options.update_idletasks()
-        canvas.configure(width=max(dpix(380), self.options.winfo_reqwidth()))
+        scan, header = self._section(self.options, "扫描参数")
+        scan.pack(fill="x", pady=(dpix(10), 0))
+        tk.Label(header, text="中心 → 高温 → 低温 → 中心", bg=COLOR_WHITE,
+                 fg=COLOR_TEXT_SECONDARY, font=SMALL).pack(side="right")
+        self._field_row(scan, [(f"wave{i}", f"{name}波长 (nm)", "") for i, name in enumerate(POINT_NAMES)])
+        tk.Frame(scan, bg=LINE, height=1).pack(fill="x", pady=dpix(9))
+        self._field_row(scan, [
+            ("coarse", "粗扫 I (mA)", ""), ("fine1", "细扫 I1 (mA)", ""),
+            ("fine2", "细扫 I2 (mA)", ""), ("fine3", "细扫 I3 (mA)", ""),
+        ])
 
-    def _build_status(self) -> None:
-        right = ttk.Frame(self.root, padding=(0, 10, 10, 10))
-        right.pack(fill="both", expand=True)
-        panel = ttk.LabelFrame(right, text="扫描进度    0～18 GHz  ·  RBW 100 kHz", padding=12)
-        panel.pack(fill="x")
-        rows = [
-            ("mode", "扫描模式", "stage", "当前步骤"),
-            ("completed", "已完成段数", "hits", "出峰次数"),
-            ("state", "状态", "remaining", "剩余保持"),
-            ("target", "目标波长", "wave", "当前波长"),
-            ("set_temp", "设置温度", "temp", "实际温度"),
-            ("set_current", "设置电流", "current", "实际电流"),
-        ]
-        for row, (key1, title1, key2, title2) in enumerate(rows):
-            for column, key, title in ((0, key1, title1), (2, key2, title2)):
-                ttk.Label(panel, text=title).grid(row=row, column=column, sticky="w", pady=5)
-                self.labels[key] = tk.StringVar(value="—")
-                ttk.Label(panel, textvariable=self.labels[key], foreground=COLOR_ACCENT,
-                          font=(FONT_FAMILY, FONT_SIZE_BODY, "bold")).grid(
-                              row=row, column=column + 1, sticky="w", padx=(8, 12))
-        panel.columnconfigure(1, weight=1)
-        panel.columnconfigure(3, weight=1)
-        self.progress = ttk.Progressbar(panel, mode="determinate")
-        self.progress.grid(row=len(rows), column=0, columnspan=4, sticky="ew", pady=(8, 0))
+        stability, _ = self._section(self.options, "到位与保持")
+        stability.pack(fill="x", pady=(dpix(10), 0))
+        self._field_row(stability, [
+            ("temp_tol", "温度容差 (°C)", "0.05"), ("current_tol", "电流容差 (mA)", "1"),
+            ("timeout", "到位超时 (s)", "300"),
+        ])
+        tk.Frame(stability, bg=COLOR_WHITE, height=dpix(7)).pack()
+        self._field_row(stability, [
+            ("temp_hold", "温度保持时间 (s)", "3"), ("current_hold", "电流保持时间 (s)", "3"),
+        ], columns=3)
+
+        peaks, _ = self._section(self.options, "峰值检测")
+        peaks.pack(fill="x", pady=(dpix(10), 0))
+        self._field_row(peaks, [
+            ("guard", "邻域点数", "10"), ("threshold", "峰值阈值 (dB)", "3"),
+            ("prominence", "邻域显著性 (dB)", "5"),
+        ])
+
+    def _resize_options(self, event: tk.Event) -> None:
+        if event.widget == self.canvas:
+            self.canvas.itemconfigure(self.options_window, width=event.width)
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        if self.options.winfo_reqheight() > self.canvas.winfo_height():
+            self.scroll.pack(side="right", fill="y")
+        else:
+            self.scroll.pack_forget()
+            self.canvas.yview_moveto(0)
+
+    def _wheel(self, event: tk.Event) -> None:
+        if str(event.widget).startswith(str(self.canvas)) and self.scroll.winfo_ismapped():
+            self.canvas.yview_scroll(-int(event.delta * dpix(48) / 120), "units")
+
+    def _reveal_field(self, event: tk.Event) -> None:
+        """键盘切换输入框时一并显示字段名。"""
+        if not self.scroll.winfo_ismapped():
+            return
+        cell = event.widget.master
+        top = cell.winfo_rooty() - self.canvas.winfo_rooty()
+        bottom = top + cell.winfo_height() + dpix(10)
+        if top < 0:
+            self.canvas.yview_scroll(top - dpix(8), "units")
+        elif bottom > self.canvas.winfo_height():
+            self.canvas.yview_scroll(bottom - self.canvas.winfo_height(), "units")
+
+    def _build_status(self, body: tk.Frame) -> None:
+        right = tk.Frame(body, bg=COLOR_BG)
+        right.grid(row=0, column=1, sticky="nsew")
+        for key in ("mode", "state", "stage", "completed", "hits", "remaining",
+                    "target", "wave", "set_temp", "temp", "set_current", "current"):
+            self.labels[key] = tk.StringVar(value="—")
+        self.labels["mode"].set("")
         self.labels["state"].set("就绪")
-        logs = ttk.LabelFrame(right, text="运行日志", padding=6)
-        logs.pack(fill="both", expand=True, pady=(10, 0))
-        self.log_box = ScrolledText(logs, width=56, height=12, wrap="word", relief="flat",
-                                    font=(FONT_FAMILY, FONT_SIZE_BODY), padx=6, pady=6)
+        self.labels["stage"].set("等待开始")
+        self.labels["hits"].set("0")
+
+        progress, header = self._section(right, "扫描进度")
+        progress.pack(fill="x")
+        tk.Label(header, textvariable=self.labels["mode"], bg=COLOR_WHITE, fg=COLOR_ACCENT,
+                 font=(FONT_FAMILY, 10, "bold")).pack(side="left", padx=dpix(10))
+        tk.Label(header, textvariable=self.labels["stage"], bg=COLOR_WHITE,
+                 fg=COLOR_TEXT_SECONDARY).pack(side="right")
+        self._metrics(progress, [
+            ("已完成段数", "completed", ""), ("出峰次数", "hits", ""), ("剩余保持", "remaining", ""),
+        ])
+        track = tk.Frame(progress, height=dpix(7), bg="#E8EEF7")
+        track.pack(fill="x", pady=(dpix(13), dpix(4)))
+        self.progress = tk.Frame(track, bg=COLOR_ACCENT)
+        self.total_steps = 0
+
+        live, header = self._section(right, "实时参数")
+        live.pack(fill="x", pady=dpix(10))
+        self.condition = tk.Label(header, bg=COLOR_WHITE, fg=COLOR_ACCENT_HOVER, font=BODY)
+        self.condition.pack(side="right")
+        self._metrics(live, [
+            ("当前波长", "wave", "target"), ("光栅温度", "temp", "set_temp"),
+            ("实际电流", "current", "set_current"),
+        ])
+
+        logs, header = self._section(right, "运行日志")
+        logs.pack(fill="both", expand=True)
+        self.copy = self._button(header, "复制日志", self._copy_log)
+        self.copy.configure(state="disabled")
+        self.copy.pack(side="right")
+        tk.Frame(logs, bg=LINE, height=1).pack(fill="x")
+        self.log_box = ScrolledText(logs, width=1, height=1, wrap="char", relief="flat", bd=0,
+                                    font=BODY, bg=COLOR_WHITE, fg=COLOR_TEXT_PRIMARY,
+                                    padx=0, pady=dpix(8), spacing3=dpix(5), state="disabled")
         self.log_box.pack(fill="both", expand=True)
+        for tag, color in (("time", "#738197"), ("error", COLOR_LOG_ERROR), ("warning", "#AC620A"),
+                           ("peak", "#107757"), ("step", COLOR_ACCENT_HOVER)):
+            self.log_box.tag_configure(tag, foreground=color)
+        self.log_hint = tk.Label(self.log_box, text="粗扫    1 个电流 · 3 段变温\n细扫    3 个电流 · 9 段变温 + 3 段变流",
+                                 justify="left", bg=COLOR_WHITE, fg=COLOR_TEXT_SECONDARY, font=BODY)
+        self.log_hint.place(relx=0.5, rely=0.5, anchor="center")
+
+    def _metrics(self, parent: tk.Widget, items: List[Tuple[str, str, str]]) -> None:
+        """并排显示读数，实测值与对应的设定值在同一列。"""
+        row = tk.Frame(parent, bg=COLOR_WHITE)
+        row.pack(fill="x", pady=(dpix(4), dpix(2)))
+        for index, (title, key, setting) in enumerate(items):
+            row.columnconfigure(index, weight=1, uniform="metric")
+            cell = tk.Frame(row, bg=COLOR_WHITE)
+            cell.grid(row=0, column=index, sticky="nsew")
+            if index:
+                tk.Frame(cell, bg=LINE, width=1).pack(side="left", fill="y", padx=(0, dpix(14)))
+            tk.Label(cell, text=title, font=SMALL, bg=COLOR_WHITE, fg=COLOR_TEXT_SECONDARY).pack(anchor="w")
+            tk.Label(cell, textvariable=self.labels[key], font=("Segoe UI", 15, "bold"),
+                     fg=COLOR_ACCENT_HOVER if setting else COLOR_TEXT_PRIMARY,
+                     bg=COLOR_WHITE, anchor="w", width=1).pack(fill="x", pady=dpix(2))
+            if setting:
+                pair = tk.Frame(cell, bg=COLOR_WHITE)
+                pair.pack(anchor="w")
+                tk.Label(pair, text="目标" if setting == "target" else "设置", font=SMALL,
+                         fg=COLOR_TEXT_SECONDARY, bg=COLOR_WHITE).pack(side="left")
+                tk.Label(pair, textvariable=self.labels[setting], font=SMALL,
+                         fg=COLOR_TEXT_SECONDARY, bg=COLOR_WHITE).pack(side="left", padx=dpix(3))
+
+    def _safe_log_append(self, text: str) -> None:
+        """区分时间、步骤、出峰和异常，查看历史时保留滚动位置。"""
+        if self.log_hint.winfo_manager():
+            self.log_hint.place_forget()
+            self.copy.configure(state="normal")
+        stamp, _, message = text.partition("] ")
+        tag = ""
+        if "[错误]" in message or "失败" in message:
+            tag = "error"
+        elif "[警告]" in message or "超时" in message:
+            tag = "warning"
+        elif "检测到" in message or "测试完成" in message:
+            tag = "peak"
+        elif message.startswith(("开始", "第 ")) and "未出峰" not in message:
+            tag = "step"
+        follow = self.log_box.yview()[1] >= 0.999 or self.log_box.index("end-1c") == "1.0"
+        self.log_box.configure(state="normal")
+        self.log_box.insert("end", stamp + "]  ", "time")
+        self.log_box.insert("end", message, tag)
+        self.log_box.configure(state="disabled")
+        if follow:
+            self.log_box.yview_moveto(1.0)
+        print(text, end="")
+
+    def _copy_log(self) -> None:
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.log_box.get("1.0", "end-1c"))
 
     def _refresh_ports(self) -> None:
         try:
@@ -535,32 +732,35 @@ class SingleFrequency2GUI(BaseTestGUI):
         values = {key: widget.get().strip() for key, widget in self.fields.items()}
         for key, label in (("ip", "频谱仪 IP"), ("port", "DFB 串口"), ("output", "输出目录")):
             if not values[key]:
-                raise ValueError(f"请填写{label}")
+                raise FieldError(key, f"请填写{label}")
 
         def number(key: str, title: str, positive: bool = False) -> float:
             """解析输入，拒绝非有限数和超出范围的值。"""
             try:
                 value = float(values[key])
             except ValueError as exc:
-                raise ValueError(f"请填写有效的{title}") from exc
+                raise FieldError(key, f"请填写有效的{title}") from exc
             if not math.isfinite(value) or value < 0 or (positive and value == 0):
-                raise ValueError(f"{title}应为{'正数' if positive else '非负数'}")
+                raise FieldError(key, f"{title}应为{'正数' if positive else '非负数'}")
             return value
 
-        waves = [number(f"wave{i}", f"{name}波长", True) for i, name in enumerate(POINT_NAMES)]
-        if any(round(w, 4) != w for w in waves):
-            raise ValueError("波长最多保留 4 位小数")
+        waves = []
+        for i, name in enumerate(POINT_NAMES):
+            wavelength = number(f"wave{i}", f"{name}波长", True)
+            if round(wavelength, 4) != wavelength:
+                raise FieldError(f"wave{i}", f"{name}波长最多保留 4 位小数")
+            waves.append(wavelength)
         currents = []
         for key in (("fine1", "fine2", "fine3") if fine else ("coarse",)):
             current = number(key, f"细扫电流 {key[-1]}" if fine else "粗扫电流", True)
             if not current.is_integer() or current > 65535:
-                raise ValueError("电流应为 1～65535 的整数（mA）")
+                raise FieldError(key, "电流应为 1～65535 的整数（mA）")
+            if current in currents:
+                raise FieldError(key, "请填写三个不同的细扫电流")
             currents.append(int(current))
-        if len(set(currents)) != len(currents):
-            raise ValueError("请填写三个不同的细扫电流")
         guard = number("guard", "邻域点数", True)
         if not guard.is_integer():
-            raise ValueError("邻域点数必须为正整数")
+            raise FieldError("guard", "邻域点数必须为正整数")
         return ScanSettings(
             ip=values["ip"], port=values["port"], output=os.path.abspath(values["output"]),
             wavelengths=(waves[0], waves[1], waves[2]), currents=tuple(currents),
@@ -570,40 +770,149 @@ class SingleFrequency2GUI(BaseTestGUI):
             threshold=number("threshold", "峰值阈值"), prominence=number("prominence", "邻域显著性"),
         )
 
-    def _set_busy(self, busy: bool) -> None:
-        for widget in (*self.fields.values(), self.refresh, self.browse, self.coarse, self.fine):
-            widget.configure(state="disabled" if busy else "normal")
-        self.pause.configure(text="暂停", state="normal" if busy else "disabled")
-        self.stop.configure(state="normal" if busy else "disabled")
+    def _toggle_connection(self, key: str) -> None:
+        """仅检查选中的设备地址，在后台连接或断开该设备。"""
+        if self.closing or (self.worker and self.worker.is_alive()):
+            return
+        field = self.fields[key]
+        address = field.get().strip()
+        if not address:
+            field.state(["invalid"])
+            field.focus_set()
+            self.log("[错误] 请填写频谱仪 IP" if key == "ip" else "[错误] 请选择 DFB 串口")
+            return
+        field.state(["!invalid"])
+        self._set_busy(True, scanning=False)
+        button = self.connect_buttons[key]
+        button.configure(text=button.cget("text") + "中", padx=0)
+        self.start_worker(lambda: self._change_connection(key, address))
+        self.root.after(100, self._watch_worker)
+
+    def _change_connection(self, key: str, address: str) -> None:
+        """验证通信后才保留连接，失败时只释放本次打开的设备。"""
+        name = "频谱仪" if key == "ip" else "DFB"
+        if (self.analyzer if key == "ip" else self.laser) is not None:
+            self._disconnect(key)
+            return
+        self.log(f"正在连接 {name} {address}…")
+        try:
+            if key == "ip":
+                self.analyzer = FullSpanAnalyzer(address, CFG.single_freq.sa_timeout_s, self.log)
+                if not self.analyzer.connect():
+                    raise OSError("VXI-11 和 TCP Socket 5025 均不可用")
+            else:
+                self.laser = ScanLaser(address, log_func=self.log)
+                self.laser.open()
+                state = self.laser.read_status()
+                self.log(f"DFB 通信正常，波长 {state['wavelength']:.4f} nm，"
+                         f"光栅温度 {state['grating_temp']:.3f} °C，电流 {state['actual_current']:.0f} mA")
+        except Exception as exc:
+            self.log(f"[错误] {name} {address} 连接失败：{exc}")
+            self._disconnect(key)
+
+    def _disconnect(self, key: str) -> None:
+        """释放手动打开的单台设备。"""
+        device = self.analyzer if key == "ip" else self.laser
+        if device is None:
+            return
+        name = "频谱仪" if key == "ip" else "DFB"
+        try:
+            device.close()
+            self.log(f"{name} 已断开")
+        except Exception as exc:
+            self.log(f"[警告] {name}断开失败：{exc}")
+        finally:
+            if key == "ip":
+                self.analyzer = None
+            else:
+                self.laser = None
+
+    def _set_busy(self, busy: bool, scanning: bool = True) -> None:
+        """连接期间可编辑扫描参数，扫描期间锁定所有参数和设备操作。"""
+        self.scanning = busy and scanning
+        for key, field in self.fields.items():
+            locked = self.scanning or (busy and key in self.connect_buttons)
+            field.configure(state="disabled" if locked else "normal")
+        self.browse.configure(state="disabled" if self.scanning else "normal")
+        self.refresh.configure(state="disabled" if busy or self.laser else "normal")
+        for key, device in (("ip", self.analyzer), ("port", self.laser)):
+            if device is not None:
+                self.fields[key].configure(state="disabled")
+            self.connect_buttons[key].configure(
+                text="断开" if device is not None else "连接", padx=dpix(2),
+                bg="#E2F5EF" if device is not None else TINT,
+                fg="#117D68" if device is not None else COLOR_ACCENT_HOVER,
+                state="disabled" if busy else "normal", cursor="" if busy else "hand2",
+            )
+        self.pause.configure(text="暂停")
+        for button, enabled, color, active in (
+            (self.coarse, not busy, "#117D68", "#096A56"),
+            (self.fine, not busy, COLOR_ACCENT, COLOR_ACCENT_HOVER),
+            (self.pause, self.scanning, "#AB6508", "#8D5105"),
+            (self.stop, self.scanning, "#CB3644", "#AE2A35"),
+        ):
+            button.configure(state="normal" if enabled else "disabled", cursor="hand2" if enabled else "",
+                             bg=color if enabled else "#EEF1F6", fg=COLOR_WHITE,
+                             activebackground=active, activeforeground=COLOR_WHITE)
+        self._show_state()
+
+    def _show_state(self) -> None:
+        state = self.labels["state"].get()
+        detail = ""
+        if state in ("就绪", "已停止", "测试完成", "测试失败"):
+            color = {"测试失败": COLOR_LOG_ERROR, "已停止": COLOR_TEXT_SECONDARY}.get(state, "#117D68")
+        elif self.stop_flag.is_set() or state == "恢复原设定":
+            state, color = "停止中", "#A45D08"
+        elif self.pause_flag.is_set():
+            state, color = "已暂停", "#A45D08"
+        else:
+            detail = state
+            state, color = "运行中", COLOR_ACCENT_HOVER
+        self.state_badge.configure(text=f"●  {state}", fg=color)
+        self.condition.configure(text=detail)
 
     def _update(self, **values: object) -> None:
         def display() -> None:
             """在 Tk 主线程同步状态和进度。"""
             for key, value in values.items():
                 if key == "progress":
-                    self.progress.configure(value=value)
+                    self.progress.place(relwidth=float(value) / self.total_steps, relheight=1)
                 else:
                     self.labels[key].set(str(value))
+            if "state" in values:
+                self._show_state()
 
         self.root.after(0, display)
 
     def _start(self, fine: bool) -> None:
         if self.worker and self.worker.is_alive():
             return
+        for field in self.fields.values():
+            field.state(["!invalid"])
         try:
             settings = self._settings(fine)
-        except ValueError as exc:
+        except FieldError as exc:
+            field = self.fields[exc.key]
+            field.state(["invalid"])
             messagebox.showerror("参数错误", str(exc), parent=self.root)
+            field.focus_set()
+            field.selection_range(0, "end")
             return
         self.pause_flag.clear()
-        self._set_busy(True)
-        runner = ScanRunner(settings, self.stop_flag, self.pause_flag, self.log, self._update)
+        # 从这里起由扫描线程统一管理两台设备，测试结束时一并释放。
+        runner = ScanRunner(settings, self.stop_flag, self.pause_flag, self.log, self._update,
+                            laser=self.laser, analyzer=self.analyzer)
+        self.laser = self.analyzer = None
         for label in self.labels.values():
             label.set("—")
         self.labels["mode"].set(settings.mode)
         self.labels["completed"].set(f"0/{len(runner.steps)}")
         self.labels["hits"].set("0")
-        self.progress.configure(maximum=len(runner.steps), value=0)
+        self.stop_flag.clear()
+        self.labels["state"].set("准备中")
+        self._set_busy(True)
+        self.total_steps = len(runner.steps)
+        self.progress.place_forget()
         self.log(f"开始{settings.mode}，共 {len(runner.steps)} 段")
         self.start_worker(lambda: self._execute(runner))
         self.root.after(100, self._watch_worker)
@@ -625,7 +934,7 @@ class SingleFrequency2GUI(BaseTestGUI):
         if self.worker and self.worker.is_alive():
             self.root.after(100, self._watch_worker)
         elif self.closing:
-            self.root.destroy()
+            self.close()
         else:
             self._set_busy(False)
 
@@ -638,19 +947,32 @@ class SingleFrequency2GUI(BaseTestGUI):
             self.pause_flag.set()
             self.pause.configure(text="继续")
             self.log("已暂停，保留当前迹线")
+        self._show_state()
 
     def _stop(self) -> None:
         self.stop_flag.set()
-        self.pause.configure(state="disabled")
-        self.stop.configure(state="disabled")
+        self._show_state()
+        for button in (self.pause, self.stop):
+            button.configure(state="disabled", bg="#EEF1F6", cursor="")
         self.log("正在停止，等待设备释放…")
 
-    def _close(self) -> None:
+    def close(self) -> None:
+        """关闭窗口，扫描中先等待工作线程恢复设置并释放设备。"""
+        self.closing = True
         if self.worker and self.worker.is_alive():
-            self.closing = True
-            self._stop()
+            if self.scanning and not self.stop_flag.is_set():
+                self._stop()
+        elif self.analyzer or self.laser:
+            self._set_busy(True, scanning=False)
+            self.start_worker(self._disconnect_all)
+            self.root.after(100, self._watch_worker)
         else:
             self.root.destroy()
+
+    def _disconnect_all(self) -> None:
+        """关窗时释放尚未交给扫描线程的手动连接。"""
+        self._disconnect("ip")
+        self._disconnect("port")
 
 
 if __name__ == "__main__":
