@@ -235,6 +235,7 @@ class TimeDomain(VisaInstrument):
         self.log(f"[记录] DC 平均值 = {vavg:.4f} V")
         # 写入 avg.csv
         csv_path = os.path.join(self.params["OUTPUT_DIR"], "avg.csv")
+        os.makedirs(os.path.dirname(csv_path), exist_ok=True)
         append_row_csv(csv_path, [vavg], header=["Vavg_DC(V)"])
         return vavg
 
@@ -355,6 +356,7 @@ class TimeDomainGUI(BaseTestGUI):
         try:
             # 清空输出文件夹
             out_dir = str(self.params["OUTPUT_DIR"])
+            os.makedirs(out_dir, exist_ok=True)
             self.log(f"[测试] 正在清空输出文件夹: {out_dir}")
             clear_directory(out_dir, log_func=self.log)
             self.log("[测试] 输出文件夹清空完成")
@@ -387,6 +389,7 @@ class TimeDomainGUI(BaseTestGUI):
                 self.log(f"[结果] {freq}Hz - 调制深度 = {mod_depth:.2f}%")
                 # 截图前记录 Vpp 和调制深度到 CSV
                 vpp_csv_path = os.path.join(self.params["OUTPUT_DIR"], CFG.time_domain.vpp_csv_filename)
+                os.makedirs(os.path.dirname(vpp_csv_path), exist_ok=True)
                 append_row_csv(vpp_csv_path, [freq, vpp * 1000, f"{mod_depth:.2f}"],
                                header=["频率(Hz)", "Vpp(mV)", "调制深度(%)"])
                 self.log(f"[记录] Vpp 已写入 {vpp_csv_path}")
