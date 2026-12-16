@@ -11,6 +11,7 @@ import time
 import tkinter as tk
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
 from tkinter import messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
@@ -39,6 +40,18 @@ Log = Callable[[str], None]
 Status = Dict[str, float]
 
 
+class CurrentChannel(Enum):
+    """双管 DFB 的电流通道，放大器只有一个回读字段。"""
+
+    SEED = "种子电流"
+    AMPLIFIER = "放大器电流"
+
+    @property
+    def readback_key(self) -> str:
+        """返回实时查询中用于判断到位的字段。"""
+        return "current2" if self is CurrentChannel.AMPLIFIER else "actual_current"
+
+
 @dataclass(frozen=True)
 class ScanSettings:
     """单次测试的参数快照，波长按中心、高温、低温排列。"""
@@ -57,6 +70,7 @@ class ScanSettings:
     threshold: float = CFG.single_freq.peak_threshold_db
     prominence: float = 5
     protection: int = 2
+    channel: CurrentChannel = CurrentChannel.SEED
 
     @property
     def mode(self) -> str:
@@ -151,6 +165,8 @@ class ScanLaser(DFBLaserController):
             raise ValueError("设备波长标定系数 Wave_T_index 为 0")
         self.log(f"设备范围：{temp_min / 1000:.3f}～{temp_max / 1000:.3f} °C，"
                  f"{current_min}～{current_max} mA")
+        if settings.channel is CurrentChannel.AMPLIFIER:
+            self.log("放大器沿用设备返回的电流范围，以电流2回读判断到位，中断时尝试恢复测试前的回读值")
         for current in settings.currents:
             if not current_min <= current <= current_max:
                 raise ValueError(f"电流 {current} mA 超出设备范围")
@@ -173,9 +189,10 @@ class ScanLaser(DFBLaserController):
             raise OSError("DFB 实时数据不完整")
         return status
 
-    def write_current(self, current: int) -> None:
-        """设置电流 1，单位为整数 mA，不写入永久存储。"""
-        self._send_frame(self.CMD_SET_CURRENT1, struct.pack(">HB", current, 0))
+    def write_current(self, current: int, channel: CurrentChannel = CurrentChannel.SEED) -> None:
+        """按所选通道写入整数 mA，不写入永久存储。"""
+        command = {CurrentChannel.SEED: self.CMD_SET_CURRENT1, CurrentChannel.AMPLIFIER: self.CMD_SET_CURRENT2}
+        self._send_frame(command[channel], struct.pack(">HB", current, 0))
 
     def write_temperature(self, temp: int) -> None:
         """下发经波长标定换算的光栅温度，单位为毫摄氏度。"""
@@ -287,14 +304,17 @@ class ScanRunner:
             raise ScanStopped
         return time.monotonic() - self.paused_seconds
 
-    def _read(self) -> Status:
+    def _read(self, target: Optional[int] = None) -> Status:
+        """显示所选通道的回读值，放大器另列程序目标，不冒充设备设定值。"""
         state = self.laser.read_status()
+        channel = self.settings.channel
+        setting = state["set_current"] if channel is CurrentChannel.SEED else target
         self.update(
             wave=f"{state['wavelength']:.4f} nm",
             temp=f"{state['grating_temp']:.3f} °C",
             set_temp=f"{state['grating_set_temp']:.3f} °C",
-            current=f"{state['actual_current']:.0f} mA",
-            set_current=f"{state['set_current']:.0f} mA",
+            current=f"{state[channel.readback_key]:.0f} mA",
+            set_current=f"{setting:.0f} mA" if setting is not None else "—",
         )
         return state
 
@@ -310,17 +330,19 @@ class ScanRunner:
         hold_start = None
         while True:
             poll_start = self._checkpoint()
-            state = self._read()
+            state = self._read(step.current)
             now = self._checkpoint()
-            if state["set_current"] != step.current or state["grating_set_temp"] != temp:
+            if cfg.channel is CurrentChannel.SEED and state["set_current"] != step.current:
                 raise OSError(
-                    f"设置回读不符，期望 {step.current} mA / {temp:.3f} °C，"
-                    f"回读 {state['set_current']} mA / {state['grating_set_temp']:.3f} °C"
+                    f"种子电流设置回读不符，期望 {step.current} mA，回读 {state['set_current']} mA"
                 )
+            if state["grating_set_temp"] != temp:
+                raise OSError(f"光栅温度设置回读不符，期望 {temp:.3f} °C，回读 {state['grating_set_temp']:.3f} °C")
             temp_ok = abs(state["grating_temp"] - temp) <= cfg.temp_tol + 1e-9
-            current_ok = abs(state["actual_current"] - step.current) <= cfg.current_tol
+            current = state[cfg.channel.readback_key]
+            current_ok = abs(current - step.current) <= cfg.current_tol
             reached = current_ok if step.change_current else temp_ok
-            if preparing:
+            if preparing or (cfg.channel is CurrentChannel.AMPLIFIER and not step.change_current):
                 reached = temp_ok and current_ok
             if not reached:
                 if hold_start is not None:
@@ -329,8 +351,8 @@ class ScanRunner:
                 hold_start = None
             if hold_start is None and now >= deadline:
                 raise TimeoutError(
-                    f"{cfg.timeout:g} 秒内未到位，实测 "
-                    f"{state['actual_current']} mA / {state['grating_temp']:.3f} °C"
+                    f"{cfg.timeout:g} 秒内未到位，{cfg.channel.value}回读 "
+                    f"{current} mA / {state['grating_temp']:.3f} °C"
                 )
             if reached:
                 consecutive += 1
@@ -350,11 +372,11 @@ class ScanRunner:
         wave = cfg.wavelengths[step.point]
         self.stage = f"第 {number}/{len(self.steps)} 段  {step.direction}"
         self.update(stage=self.stage, target=f"{wave:.4f} nm", state="开启最大保持", remaining="—")
-        self.log(f"{self.stage}，目标 {step.current} mA / {wave:.4f} nm")
+        self.log(f"{self.stage}，目标{cfg.channel.value} {step.current} mA / {wave:.4f} nm")
         self.analyzer.begin_segment()
         self._checkpoint()
         if step.change_current:
-            self.laser.write_current(step.current)
+            self.laser.write_current(step.current, cfg.channel)
         else:
             self.laser.write_temperature(self.temperatures[step.point])
         state = self._wait_for_target(step)
@@ -365,7 +387,8 @@ class ScanRunner:
         peaks = self.detector.find(x, y)
         self._checkpoint()
         if peaks:
-            name = (f"{number:02d}_{step.direction}_I{state['actual_current']:.0f}mA"
+            prefix = "AMP_I" if cfg.channel is CurrentChannel.AMPLIFIER else "I"
+            name = (f"{number:02d}_{step.direction}_{prefix}{state[cfg.channel.readback_key]:.0f}mA"
                     f"_T{state['grating_temp']:.3f}C")
             self.update(state="保存出峰数据")
             _, png, _ = self.detector.save_csv_png(x, y, peaks, self.output, name, rbw_hz=RBW_HZ)
@@ -379,11 +402,13 @@ class ScanRunner:
     def _restore(self, initial: Status) -> None:
         """独立尝试恢复两项原设定，直接还原波长对应的原光栅设定以免舍入。"""
         self.update(state="恢复原设定", remaining="—")
-        original_current = int(initial["set_current"])
+        channel = self.settings.channel
+        restore_key = "set_current" if channel is CurrentChannel.SEED else "current2"
+        original_current = int(initial[restore_key])
         original_temp = round(initial["grating_set_temp"] * 1000)
-        self.log(f"尝试恢复原设定 {original_current} mA / {original_temp / 1000:.3f} °C")
+        self.log(f"尝试恢复{channel.value} {original_current} mA / 光栅温度 {original_temp / 1000:.3f} °C")
         try:
-            self.laser.write_current(original_current)
+            self.laser.write_current(original_current, channel)
         except Exception as exc:
             self.log(f"[警告] 恢复电流指令失败：{exc}")
         try:
@@ -391,10 +416,12 @@ class ScanRunner:
         except Exception as exc:
             self.log(f"[警告] 恢复光栅温度指令失败：{exc}")
         try:
-            state = self._read()
-            if state["set_current"] != original_current or state["grating_set_temp"] != original_temp / 1000:
-                raise OSError("设定值与测试前不一致")
-            self.log("原电流和光栅温度设定已回读确认")
+            state = self._read(original_current)
+            tolerance = self.settings.current_tol if channel is CurrentChannel.AMPLIFIER else 0
+            if (abs(state[restore_key] - original_current) > tolerance
+                    or state["grating_set_temp"] != original_temp / 1000):
+                raise OSError("回读值与测试前不一致")
+            self.log(f"{channel.value}和光栅温度恢复已回读确认")
         except Exception as exc:
             self.log(f"[警告] 无法确认设备恢复，请检查设备：{exc}")
 
@@ -420,11 +447,11 @@ class ScanRunner:
             self.stage = "准备首电流和中心波长"
             first = self.settings.currents[0]
             self.update(stage=self.stage, target=f"{self.settings.wavelengths[0]:.4f} nm", state="准备中")
-            self.log(f"{self.stage}：{first} mA / {self.settings.wavelengths[0]:.4f} nm")
+            self.log(f"{self.stage}：{self.settings.channel.value} {first} mA / {self.settings.wavelengths[0]:.4f} nm")
             before = self._read()
             self._checkpoint()
             initial = before
-            self.laser.write_current(first)
+            self.laser.write_current(first, self.settings.channel)
             self._checkpoint()
             self.laser.write_temperature(self.temperatures[0])
             self._wait_for_target(Step(first, 0, self.stage), preparing=True)
@@ -499,6 +526,10 @@ class SingleFrequency2GUI(BaseTestGUI):
                       foreground=[("disabled", COLOR_TEXT_SECONDARY)])
         style.configure("Vertical.TScrollbar", gripcount=0, arrowsize=dpix(12),
                         troughcolor=COLOR_WHITE, background=COLOR_ENTRY_BORDER, borderwidth=0)
+        style.configure("Channel.TRadiobutton", background=COLOR_WHITE, foreground=COLOR_TEXT_PRIMARY,
+                        font=BODY, padding=dpix(2))
+        style.map("Channel.TRadiobutton", background=[("active", COLOR_WHITE)],
+                  foreground=[("selected", COLOR_ACCENT_HOVER), ("disabled", COLOR_TEXT_SECONDARY)])
 
     def _build_header(self) -> None:
         self.header = tk.Frame(self.root, bg=COLOR_WHITE, padx=dpix(18), pady=dpix(13))
@@ -590,7 +621,19 @@ class SingleFrequency2GUI(BaseTestGUI):
         tk.Label(header, text="中心 → 高温 → 低温 → 中心", bg=COLOR_WHITE,
                  fg=COLOR_TEXT_SECONDARY, font=SMALL).pack(side="right")
         self._field_row(scan, [(f"wave{i}", f"{name}波长 (nm)", "") for i, name in enumerate(POINT_NAMES)])
-        tk.Frame(scan, bg=LINE, height=1).pack(fill="x", pady=dpix(9))
+        tk.Frame(scan, bg=LINE, height=1).pack(fill="x", pady=(dpix(9), dpix(6)))
+        channel_row = tk.Frame(scan, bg=COLOR_WHITE)
+        channel_row.pack(fill="x", pady=(0, dpix(6)))
+        tk.Label(channel_row, text="调节对象", bg=COLOR_WHITE, fg=COLOR_TEXT_SECONDARY,
+                 font=SMALL, padx=0).pack(side="left")
+        self.channel = tk.StringVar(value=ScanSettings.channel.value)
+        self.channel_buttons: List[ttk.Radiobutton] = []
+        for channel in CurrentChannel:
+            button = ttk.Radiobutton(channel_row, text=channel.value, value=channel.value,
+                                     variable=self.channel, style="Channel.TRadiobutton",
+                                     command=self._channel_changed)
+            button.pack(side="left", padx=(dpix(14), 0))
+            self.channel_buttons.append(button)
         self._field_row(scan, [
             ("coarse", "粗扫 I (mA)", ""), ("fine1", "细扫 I1 (mA)", ""),
             ("fine2", "细扫 I2 (mA)", ""), ("fine3", "细扫 I3 (mA)", ""),
@@ -615,6 +658,17 @@ class SingleFrequency2GUI(BaseTestGUI):
             ("threshold", "阈值 (dB)", f"{CFG.single_freq.peak_threshold_db:g}"),
             ("prominence", "显著性 (dB)", f"{ScanSettings.prominence:g}"),
         ])
+
+    def _channel_changed(self) -> None:
+        """切换通道时清空上次的电流读数，避免把旧读数标为新通道。"""
+        channel = CurrentChannel(self.channel.get())
+        title = f"{channel.value}回读"
+        if self.current_title.cget("text") == title:
+            return
+        self.current_title.configure(text=title)
+        self.current_caption.configure(text="设置" if channel is CurrentChannel.SEED else "目标")
+        self.labels["current"].set("—")
+        self.labels["set_current"].set("—")
 
     def _resize_options(self, event: tk.Event) -> None:
         if event.widget == self.canvas:
@@ -673,7 +727,7 @@ class SingleFrequency2GUI(BaseTestGUI):
         self.condition.pack(side="right")
         self._metrics(live, [
             ("当前波长", "wave", "target"), ("光栅温度", "temp", "set_temp"),
-            ("实际电流", "current", "set_current"),
+            ("种子电流回读", "current", "set_current"),
         ])
 
         logs, header = make_section(right, "运行日志")
@@ -703,15 +757,19 @@ class SingleFrequency2GUI(BaseTestGUI):
             cell.grid(row=0, column=index, sticky="nsew")
             if index:
                 tk.Frame(cell, bg=LINE, width=1).pack(side="left", fill="y", padx=(0, dpix(14)))
-            tk.Label(cell, text=title, font=SMALL, bg=COLOR_WHITE, fg=COLOR_TEXT_SECONDARY).pack(anchor="w")
+            heading = tk.Label(cell, text=title, font=SMALL, bg=COLOR_WHITE, fg=COLOR_TEXT_SECONDARY)
+            heading.pack(anchor="w")
             tk.Label(cell, textvariable=self.labels[key], font=("Segoe UI", 15, "bold"),
                      fg=COLOR_ACCENT_HOVER if setting else COLOR_TEXT_PRIMARY,
                      bg=COLOR_WHITE, anchor="w", width=1).pack(fill="x", pady=dpix(2))
             if setting:
                 pair = tk.Frame(cell, bg=COLOR_WHITE)
                 pair.pack(anchor="w")
-                tk.Label(pair, text="目标" if setting == "target" else "设置", font=SMALL,
-                         fg=COLOR_TEXT_SECONDARY, bg=COLOR_WHITE).pack(side="left")
+                caption = tk.Label(pair, text="目标" if setting == "target" else "设置", font=SMALL,
+                                   fg=COLOR_TEXT_SECONDARY, bg=COLOR_WHITE)
+                caption.pack(side="left")
+                if key == "current":
+                    self.current_title, self.current_caption = heading, caption
                 tk.Label(pair, textvariable=self.labels[setting], font=SMALL,
                          fg=COLOR_TEXT_SECONDARY, bg=COLOR_WHITE).pack(side="left", padx=dpix(3))
 
@@ -787,6 +845,7 @@ class SingleFrequency2GUI(BaseTestGUI):
             raise FieldError("protection", "保护点数必须为非负整数")
         return ScanSettings(
             ip=values["ip"], port=values["port"], output=os.path.abspath(values["output"]),
+            channel=CurrentChannel(self.channel.get()),
             wavelengths=(waves[0], waves[1], waves[2]), currents=tuple(currents),
             temp_tol=number("temp_tol", "温度容差"), current_tol=number("current_tol", "电流容差"),
             temp_hold=number("temp_hold", "温度保持时间"), current_hold=number("current_hold", "电流保持时间"),
@@ -829,7 +888,8 @@ class SingleFrequency2GUI(BaseTestGUI):
                 self.laser.open()
                 state = self.laser.read_status()
                 self.log(f"DFB 通信正常，波长 {state['wavelength']:.4f} nm，"
-                         f"光栅温度 {state['grating_temp']:.3f} °C，电流 {state['actual_current']:.0f} mA")
+                         f"光栅温度 {state['grating_temp']:.3f} °C，种子电流 {state['actual_current']:.0f} mA，"
+                         f"放大器电流回读 {state['current2']:.0f} mA")
         except Exception as exc:
             self.log(f"[错误] {name} {address} 连接失败：{exc}")
             self._disconnect(key)
@@ -854,6 +914,8 @@ class SingleFrequency2GUI(BaseTestGUI):
     def _set_busy(self, busy: bool, scanning: bool = True) -> None:
         """连接期间可编辑扫描参数，扫描期间锁定所有参数和设备操作。"""
         self.scanning = busy and scanning
+        for button in self.channel_buttons:
+            button.configure(state="disabled" if self.scanning else "normal")
         for key, field in self.fields.items():
             locked = self.scanning or (busy and key in self.connect_buttons)
             field.configure(state="disabled" if locked else "normal")
@@ -937,7 +999,7 @@ class SingleFrequency2GUI(BaseTestGUI):
         self._set_busy(True)
         self.total_steps = len(runner.steps)
         self.progress.place_forget()
-        self.log(f"开始{settings.mode}，共 {len(runner.steps)} 段")
+        self.log(f"开始{settings.mode}，调节{settings.channel.value}，共 {len(runner.steps)} 段")
         self.start_worker(lambda: self._execute(runner))
         self.root.after(100, self._watch_worker, runner)
 

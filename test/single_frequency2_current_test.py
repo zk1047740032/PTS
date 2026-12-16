@@ -1,0 +1,169 @@
+"""离线验证单频2的电流通道选择、扫描与中断恢复，不打开串口或频谱仪。"""
+
+from __future__ import annotations
+
+import struct
+import sys
+import tempfile
+import threading
+import tkinter as tk
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from typing import List, Optional, Tuple
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from path_a import SingleFrequency2 as sf
+
+
+class ChannelTest(unittest.TestCase):
+    """模拟双管 DFB 的查询响应，使用真实解析、设置和扫描流程。"""
+
+    def setUp(self) -> None:
+        """设置互不相同的种子设定、种子实测和放大器回读。"""
+        output = tempfile.TemporaryDirectory()
+        self.addCleanup(output.cleanup)
+        self.settings = sf.ScanSettings("offline", "offline", output.name, (1064, 1065, 1063),
+                                        (301,), temp_hold=0, current_hold=0, timeout=1)
+        self.seed, self.actual, self.amp, self.temp = 173, 171, 521, 28600
+        self.writes: List[Tuple[int, int]] = []
+        self.analyzer = Mock()
+        self.analyzer.finish_segment.return_value = (np.arange(51), np.full(51, -100.0))
+        self.laser = sf.ScanLaser("offline", log_func=Mock())
+        self.laser.serial = Mock(is_open=True)
+        self.enterContext(patch.object(sf.DFBLaserController, "_send_frame", side_effect=self._frame))
+        self.enterContext(patch.object(sf, "POLL_S", 0))
+
+    def _frame(self, cmd: int, payload: bytes, timeout: Optional[float]) -> Optional[bytes]:
+        """模拟串口层的已校验帧，电流2的两个字节中间填入二极管温度。"""
+        if cmd == 0xA9:
+            data = bytearray(40)
+            struct.pack_into(">HH", data, 2, self.temp, self.seed)
+            data[14], data[17] = divmod(self.amp, 256)
+            struct.pack_into(">H", data, 15, 25123)
+            struct.pack_into(">H", data, 18, self.temp)
+            struct.pack_into(">H", data, 23, self.actual)
+            return bytes([0x50, 0, self.laser.addr, 0xB7, 40]) + data + b"\0\0\r\n"
+        if cmd == 0xAA:
+            data = bytearray(124)
+            struct.pack_into(">hi", data, 25, 10000, 10610000)
+            struct.pack_into(">HHxHH", data, 95, 57000, 0, 600, 100)
+            return bytes([0x50, 0, self.laser.addr, 0xB0, 124]) + data + b"\0\0\r\n"
+        value, save = struct.unpack(">HB", payload)
+        self.assertEqual(save, 0)
+        if cmd == 0xA5:
+            self.temp = value
+        else:
+            self.writes.append((cmd, value))
+            if cmd == 0xA3:
+                self.seed = self.actual = value
+            elif cmd == 0xA4:
+                self.amp = value
+            else:
+                self.fail(f"意外指令 {cmd:#x}")
+        return None
+
+    def _runner(self, settings: sf.ScanSettings) -> sf.ScanRunner:
+        """注入已连接的模拟设备，覆盖手动连接后再选通道的情形。"""
+        return sf.ScanRunner(settings, threading.Event(), threading.Event(), Mock(), Mock(),
+                             laser=self.laser, analyzer=self.analyzer)
+
+    def test_scan(self) -> None:
+        """两路分别跑完粗扫和细扫，检查首电流、切换顺序、最终读数及另一通道不变。"""
+        self.assertIs(self.settings.channel, sf.CurrentChannel.SEED)
+        for channel, cmd in ((sf.CurrentChannel.SEED, 0xA3), (sf.CurrentChannel.AMPLIFIER, 0xA4)):
+            for currents in ((301,), (301, 402, 503)):
+                with self.subTest(channel=channel, currents=currents):
+                    self.writes.clear()
+                    self.seed, self.actual, self.amp = 173, 171, 521
+                    runner = self._runner(replace(self.settings, channel=channel, currents=currents))
+                    runner.run()
+                    expected = (301,) if len(currents) == 1 else (301, 402, 503, 301)
+                    self.assertEqual(self.writes, [(cmd, value) for value in expected])
+                    self.assertEqual((self.seed, self.amp), (301, 521) if cmd == 0xA3 else (173, 301))
+                    reads = [call.kwargs for call in runner.update.call_args_list if "current" in call.kwargs]
+                    self.assertEqual(reads[-1]["current"], "301 mA")
+                    self.assertEqual(reads[-1]["set_current"], "301 mA")
+
+    def test_stop(self) -> None:
+        """停止时种子恢复原设定，放大器恢复原回读值，并还原光栅温度。"""
+        for channel, cmd, original in ((sf.CurrentChannel.SEED, 0xA3, 173),
+                                       (sf.CurrentChannel.AMPLIFIER, 0xA4, 521)):
+            with self.subTest(channel=channel):
+                self.writes.clear()
+                runner = self._runner(replace(self.settings, channel=channel))
+                self.analyzer.begin_segment.side_effect = runner.stop.set
+                with self.assertRaises(sf.ScanStopped):
+                    runner.run()
+                self.assertEqual(self.writes, [(cmd, 301), (cmd, original)])
+                self.assertEqual(self.temp, 28600)
+
+    def test_amplifier_peak(self) -> None:
+        """目标301，回读300，按1 mA容差到位，文件记录放大器读数。"""
+        runner = self._runner(replace(self.settings, channel=sf.CurrentChannel.AMPLIFIER))
+        x = np.linspace(0, 18e9, 51)
+        y = np.full(51, -100.0)
+        y[25] = -60
+        flat = self.analyzer.finish_segment.return_value
+        self.analyzer.finish_segment.side_effect = [(x, y), flat, flat]
+        self.analyzer.begin_segment.side_effect = lambda: setattr(self, "amp", 300)
+        runner.run()
+        self.assertEqual(runner.hits, 1)
+        files = list(Path(runner.output).iterdir())
+        self.assertEqual(len(files), 3)
+        self.assertTrue(all("_AMP_I300mA_" in path.name for path in files))
+        reads = [call.kwargs for call in runner.update.call_args_list if "current" in call.kwargs]
+        self.assertEqual(reads[-1]["current"], "300 mA")
+        self.assertEqual(reads[-1]["set_current"], "301 mA")
+
+    def test_amplifier_timeout(self) -> None:
+        """即使种子电流恰好到位，放大器未到位也必须超时并恢复。"""
+        self.seed = self.actual = 301
+        runner = self._runner(replace(self.settings, channel=sf.CurrentChannel.AMPLIFIER, timeout=0.1))
+        read = self.laser.read_status
+
+        def stuck() -> sf.Status:
+            """模拟放大器一直未到位。"""
+            return dict(read(), current2=521)
+
+        with patch.object(self.laser, "read_status", side_effect=stuck), patch.object(sf, "POLL_S", 0.02):
+            with self.assertRaisesRegex(TimeoutError, "放大器电流回读 521"):
+                runner.run()
+        self.assertEqual(self.writes, [(0xA4, 301), (0xA4, 521)])
+        self.analyzer.begin_segment.assert_not_called()
+
+    def test_gui(self) -> None:
+        """检查默认项、切换、读数清空及扫描锁定，不枚举本机串口。"""
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        with patch.object(sf.list_ports, "comports", return_value=[]):
+            gui = sf.SingleFrequency2GUI(root)
+        for key, value in dict(port="offline", ip="offline", wave0="1064", wave1="1065", wave2="1063",
+                               coarse="301", fine1="301", fine2="402", fine3="503").items():
+            gui.fields[key].delete(0, "end")
+            gui.fields[key].insert(0, value)
+        seed, amp = gui.channel_buttons
+        self.assertTrue(seed.instate(["selected"]))
+        self.assertIs(gui._settings(False).channel, sf.CurrentChannel.SEED)
+        gui.labels["current"].set("171 mA")
+        amp.invoke()
+        self.assertEqual(gui.labels["current"].get(), "—")
+        self.assertEqual(gui.current_caption.cget("text"), "目标")
+        for fine in (True, False):
+            self.assertIs(gui._settings(fine).channel, sf.CurrentChannel.AMPLIFIER)
+        gui._set_busy(True)
+        seed.invoke()
+        self.assertTrue(amp.instate(["selected", "disabled"]))
+        gui._set_busy(False)
+        seed.invoke()
+        self.assertEqual(gui.current_caption.cget("text"), "设置")
+        self.assertIs(gui._settings(True).channel, sf.CurrentChannel.SEED)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -153,6 +153,7 @@ class DFBLaserController:
             'power_set':         u2(8)                / 100.0,    # 设置功率
             'power_mode':        data[11],                         # 功率模式开关
             'current_switch':    data[13],                         # 电流开关
+            'current2':          (data[14] << 8) | data[17],       # 双管机型放大器电流，高低字节不连续
             'diode_temp':        u2(15, signed=True) / 1000.0,    # 当前二极管温度 °C
             'grating_temp':      u2(18)               / 1000.0,   # 当前光栅温度 °C（无符号）
             'case_temp':         u2(21, signed=True) / 1000.0,    # 箱体温度 °C
