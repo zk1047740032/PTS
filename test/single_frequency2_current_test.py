@@ -24,12 +24,13 @@ class ChannelTest(unittest.TestCase):
     """模拟双管 DFB 的查询响应，使用真实解析、设置和扫描流程。"""
 
     def setUp(self) -> None:
-        """设置互不相同的种子设定、种子实测和放大器回读。"""
+        """为两路设置不同的量程、初始设定值和实测值。"""
         output = tempfile.TemporaryDirectory()
         self.addCleanup(output.cleanup)
         self.settings = sf.ScanSettings("offline", "offline", output.name, (1064, 1065, 1063),
                                         (301,), temp_hold=0, current_hold=0, timeout=1)
-        self.seed, self.actual, self.amp, self.temp = 173, 171, 521, 28600
+        self.seed, self.actual, self.amp_set, self.amp, self.temp = 173, 171, 520, 521, 28600
+        self.limits = (600, 100, 900, 300)
         self.writes: List[Tuple[int, int]] = []
         self.analyzer = Mock()
         self.analyzer.finish_segment.return_value = (np.arange(51), np.full(51, -100.0))
@@ -42,7 +43,7 @@ class ChannelTest(unittest.TestCase):
         """模拟串口层的已校验帧，电流2的两个字节中间填入二极管温度。"""
         if cmd == 0xA9:
             data = bytearray(40)
-            struct.pack_into(">HH", data, 2, self.temp, self.seed)
+            struct.pack_into(">HHH", data, 2, self.temp, self.seed, self.amp_set)
             data[14], data[17] = divmod(self.amp, 256)
             struct.pack_into(">H", data, 15, 25123)
             struct.pack_into(">H", data, 18, self.temp)
@@ -51,7 +52,7 @@ class ChannelTest(unittest.TestCase):
         if cmd == 0xAA:
             data = bytearray(124)
             struct.pack_into(">hi", data, 25, 10000, 10610000)
-            struct.pack_into(">HHxHH", data, 95, 57000, 0, 600, 100)
+            struct.pack_into(">HHx4H", data, 95, 57000, 0, *self.limits)
             return bytes([0x50, 0, self.laser.addr, 0xB0, 124]) + data + b"\0\0\r\n"
         value, save = struct.unpack(">HB", payload)
         self.assertEqual(save, 0)
@@ -62,7 +63,7 @@ class ChannelTest(unittest.TestCase):
             if cmd == 0xA3:
                 self.seed = self.actual = value
             elif cmd == 0xA4:
-                self.amp = value
+                self.amp_set = self.amp = value
             else:
                 self.fail(f"意外指令 {cmd:#x}")
         return None
@@ -79,7 +80,7 @@ class ChannelTest(unittest.TestCase):
             for currents in ((301,), (301, 402, 503)):
                 with self.subTest(channel=channel, currents=currents):
                     self.writes.clear()
-                    self.seed, self.actual, self.amp = 173, 171, 521
+                    self.seed, self.actual, self.amp_set, self.amp = 173, 171, 520, 521
                     runner = self._runner(replace(self.settings, channel=channel, currents=currents))
                     runner.run()
                     expected = (301,) if len(currents) == 1 else (301, 402, 503, 301)
@@ -89,10 +90,37 @@ class ChannelTest(unittest.TestCase):
                     self.assertEqual(reads[-1]["current"], "301 mA")
                     self.assertEqual(reads[-1]["set_current"], "301 mA")
 
+    def test_channel_limits(self) -> None:
+        """检查两路不同量程的边界，并在细扫末点越界时阻止整轮写入。"""
+        for channel, low, high in ((sf.CurrentChannel.SEED, 100, 600),
+                                   (sf.CurrentChannel.AMPLIFIER, 300, 900)):
+            cfg = replace(self.settings, channel=channel, currents=(low, 401, high))
+            self.assertEqual(self.laser.targets(cfg), (30000, 40000, 20000))
+            for bad in (low - 1, high + 1):
+                with self.subTest(channel=channel, bad=bad):
+                    runner = self._runner(replace(cfg, currents=(301, 402, bad)))
+                    with self.assertRaisesRegex(ValueError, f"{channel.value} {bad} mA 超出范围"):
+                        runner.run()
+        self.assertEqual(self.writes, [])
+        self.analyzer.configure.assert_not_called()
+
+    def test_disabled_amplifier(self) -> None:
+        """复现设备限值 02 58 00 64 00 00 00 00，不允许回退到种子量程。"""
+        self.limits = struct.unpack(">4H", bytes.fromhex("02 58 00 64 00 00 00 00"))
+        cfg = replace(self.settings, channel=sf.CurrentChannel.AMPLIFIER)
+        with patch.object(self.laser, "write_temperature") as temperature:
+            with self.assertRaisesRegex(ValueError, "放大器电流上下限均为 0"):
+                self._runner(cfg).run()
+            temperature.assert_not_called()
+        self.assertEqual(self.writes, [])
+        self.analyzer.configure.assert_not_called()
+        self._runner(self.settings).run()
+        self.assertEqual(self.writes, [(0xA3, 301)])
+
     def test_stop(self) -> None:
-        """停止时种子恢复原设定，放大器恢复原回读值，并还原光栅温度。"""
+        """停止时两路均恢复各自的原设定值，并还原光栅温度。"""
         for channel, cmd, original in ((sf.CurrentChannel.SEED, 0xA3, 173),
-                                       (sf.CurrentChannel.AMPLIFIER, 0xA4, 521)):
+                                       (sf.CurrentChannel.AMPLIFIER, 0xA4, 520)):
             with self.subTest(channel=channel):
                 self.writes.clear()
                 runner = self._runner(replace(self.settings, channel=channel))
@@ -101,6 +129,18 @@ class ChannelTest(unittest.TestCase):
                     runner.run()
                 self.assertEqual(self.writes, [(cmd, 301), (cmd, original)])
                 self.assertEqual(self.temp, 28600)
+
+    def test_amplifier_setting_mismatch(self) -> None:
+        """实测已到位但设备设定偏差 1 mA 时，仍须中断并恢复原设定。"""
+        runner = self._runner(replace(self.settings, channel=sf.CurrentChannel.AMPLIFIER))
+        self.analyzer.begin_segment.side_effect = lambda: setattr(self, "amp_set", 302)
+        with self.assertRaisesRegex(OSError, "放大器电流设置回读不符，期望 301 mA，回读 302 mA"):
+            runner.run()
+        self.assertEqual(self.writes, [(0xA4, 301), (0xA4, 520)])
+        reads = [call.kwargs for call in runner.update.call_args_list if "current" in call.kwargs]
+        self.assertEqual(reads[-2]["set_current"], "302 mA")
+        self.assertEqual(reads[-2]["current"], "301 mA")
+        self.analyzer.finish_segment.assert_not_called()
 
     def test_amplifier_peak(self) -> None:
         """目标301，回读300，按1 mA容差到位，文件记录放大器读数。"""
@@ -133,7 +173,7 @@ class ChannelTest(unittest.TestCase):
         with patch.object(self.laser, "read_status", side_effect=stuck), patch.object(sf, "POLL_S", 0.02):
             with self.assertRaisesRegex(TimeoutError, "放大器电流回读 521"):
                 runner.run()
-        self.assertEqual(self.writes, [(0xA4, 301), (0xA4, 521)])
+        self.assertEqual(self.writes, [(0xA4, 301), (0xA4, 520)])
         self.analyzer.begin_segment.assert_not_called()
 
     def test_gui(self) -> None:
@@ -153,7 +193,8 @@ class ChannelTest(unittest.TestCase):
         gui.labels["current"].set("171 mA")
         amp.invoke()
         self.assertEqual(gui.labels["current"].get(), "—")
-        self.assertEqual(gui.current_caption.cget("text"), "目标")
+        self.assertEqual(gui.current_title.cget("text"), "放大器电流实测")
+        self.assertEqual(gui.current_caption.cget("text"), "设置")
         for fine in (True, False):
             self.assertIs(gui._settings(fine).channel, sf.CurrentChannel.AMPLIFIER)
         gui._set_busy(True)
@@ -161,6 +202,7 @@ class ChannelTest(unittest.TestCase):
         self.assertTrue(amp.instate(["selected", "disabled"]))
         gui._set_busy(False)
         seed.invoke()
+        self.assertEqual(gui.current_title.cget("text"), "种子电流实测")
         self.assertEqual(gui.current_caption.cget("text"), "设置")
         self.assertIs(gui._settings(True).channel, sf.CurrentChannel.SEED)
 

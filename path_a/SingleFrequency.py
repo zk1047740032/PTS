@@ -54,8 +54,8 @@ class DFBLaserController:
     CMD_SYS_INFO  = 0xAA   # 系统信息查询 → 响应 0xB0
     CMD_REALTIME  = 0xA9   # 实时查询     → 响应 0xB7
     # ---- 以下为设置指令（来自 docs/DFB协议.md 第 119-204 行）----
-    CMD_SET_CURRENT1 = 0xA3   # 设置电流1 ( 2B 两位小数 + 1B 保存标志)
-    CMD_SET_CURRENT2 = 0xA4   # 设置电流2
+    CMD_SET_CURRENT1 = 0xA3   # 设置种子电流（2B 整数 mA + 1B 保存标志）
+    CMD_SET_CURRENT2 = 0xA4   # 设置放大器电流（双管机型）
     CMD_SET_TEMP_GRATING = 0xA5  # 设置光栅温度 (2B 无符号，三位小数 + 1B 保存标志)
                                 # 温度*1000 = (波长*10000 - Wave_T_offset) * 10000 / Wave_T_index
     CMD_SET_POWER_MODE = 0x5A   # 功率模式设置 (2B Power_Set + 1B 开关)
@@ -149,11 +149,12 @@ class DFBLaserController:
         return {
             'diode_set_temp':    u2(0, signed=True)  / 1000.0,   # 二极管设置温度 °C
             'grating_set_temp':  u2(2)                / 1000.0,   # 光栅设置温度 °C（无符号）
-            'set_current':       u2(4),                              # 设置电流 mA（硬件单位直接为 mA）
+            'set_current':       u2(4),                             # 种子设定电流 mA
+            'set_current2':      u2(6),                             # 放大器设定电流 mA
             'power_set':         u2(8)                / 100.0,    # 设置功率
             'power_mode':        data[11],                         # 功率模式开关
             'current_switch':    data[13],                         # 电流开关
-            'current2':          (data[14] << 8) | data[17],       # 双管机型放大器电流，高低字节不连续
+            'current2':          (data[14] << 8) | data[17],       # 放大器实测电流 mA，高低字节不连续
             'diode_temp':        u2(15, signed=True) / 1000.0,    # 当前二极管温度 °C
             'grating_temp':      u2(18)               / 1000.0,   # 当前光栅温度 °C（无符号）
             'case_temp':         u2(21, signed=True) / 1000.0,    # 箱体温度 °C

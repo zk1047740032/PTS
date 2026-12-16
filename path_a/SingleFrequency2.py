@@ -41,10 +41,15 @@ Status = Dict[str, float]
 
 
 class CurrentChannel(Enum):
-    """双管 DFB 的电流通道，放大器只有一个回读字段。"""
+    """双管 DFB 的电流通道及各自的实时查询字段。"""
 
     SEED = "种子电流"
     AMPLIFIER = "放大器电流"
+
+    @property
+    def setting_key(self) -> str:
+        """返回用于校验写入和恢复原设定的设备设定值字段。"""
+        return "set_current2" if self is CurrentChannel.AMPLIFIER else "set_current"
 
     @property
     def readback_key(self) -> str:
@@ -160,16 +165,21 @@ class ScanLaser(DFBLaserController):
             raise OSError("DFB 系统信息不完整")
         data = raw[5:-4]
         index, offset = struct.unpack_from(">hi", data, 25)
-        temp_max, temp_min, current_max, current_min = struct.unpack_from(">HHxHH", data, 95)
+        temp_max, temp_min = struct.unpack_from(">HH", data, 95)
+        channel = settings.channel
+        offset_current = 104 if channel is CurrentChannel.AMPLIFIER else 100
+        current_max, current_min = struct.unpack_from(">HH", data, offset_current)
         if not index:
             raise ValueError("设备波长标定系数 Wave_T_index 为 0")
-        self.log(f"设备范围：{temp_min / 1000:.3f}～{temp_max / 1000:.3f} °C，"
-                 f"{current_min}～{current_max} mA")
-        if settings.channel is CurrentChannel.AMPLIFIER:
-            self.log("放大器沿用设备返回的电流范围，以电流2回读判断到位，中断时尝试恢复测试前的回读值")
+        self.log(f"光栅温度范围 {temp_min / 1000:.3f}～{temp_max / 1000:.3f} °C，"
+                 f"{channel.value}范围 {current_min}～{current_max} mA")
+        if current_max == current_min == 0:
+            raise ValueError(f"{channel.value}上下限均为 0 mA，无法扫描，请检查设备配置")
+        if current_min > current_max:
+            raise ValueError(f"{channel.value}下限 {current_min} mA 高于上限 {current_max} mA，无法扫描")
         for current in settings.currents:
             if not current_min <= current <= current_max:
-                raise ValueError(f"电流 {current} mA 超出设备范围")
+                raise ValueError(f"{channel.value} {current} mA 超出范围 {current_min}～{current_max} mA")
         targets = []
         for name, wavelength in zip(POINT_NAMES, settings.wavelengths):
             temp = round((round(wavelength * 10000) - offset) * 10000 / index)
@@ -304,17 +314,16 @@ class ScanRunner:
             raise ScanStopped
         return time.monotonic() - self.paused_seconds
 
-    def _read(self, target: Optional[int] = None) -> Status:
-        """显示所选通道的回读值，放大器另列程序目标，不冒充设备设定值。"""
+    def _read(self) -> Status:
+        """显示所选通道从设备读回的实测值和设定值。"""
         state = self.laser.read_status()
         channel = self.settings.channel
-        setting = state["set_current"] if channel is CurrentChannel.SEED else target
         self.update(
             wave=f"{state['wavelength']:.4f} nm",
             temp=f"{state['grating_temp']:.3f} °C",
             set_temp=f"{state['grating_set_temp']:.3f} °C",
             current=f"{state[channel.readback_key]:.0f} mA",
-            set_current=f"{setting:.0f} mA" if setting is not None else "—",
+            set_current=f"{state[channel.setting_key]:.0f} mA",
         )
         return state
 
@@ -330,11 +339,12 @@ class ScanRunner:
         hold_start = None
         while True:
             poll_start = self._checkpoint()
-            state = self._read(step.current)
+            state = self._read()
             now = self._checkpoint()
-            if cfg.channel is CurrentChannel.SEED and state["set_current"] != step.current:
+            setting = state[cfg.channel.setting_key]
+            if setting != step.current:
                 raise OSError(
-                    f"种子电流设置回读不符，期望 {step.current} mA，回读 {state['set_current']} mA"
+                    f"{cfg.channel.value}设置回读不符，期望 {step.current} mA，回读 {setting} mA"
                 )
             if state["grating_set_temp"] != temp:
                 raise OSError(f"光栅温度设置回读不符，期望 {temp:.3f} °C，回读 {state['grating_set_temp']:.3f} °C")
@@ -403,8 +413,7 @@ class ScanRunner:
         """独立尝试恢复两项原设定，直接还原波长对应的原光栅设定以免舍入。"""
         self.update(state="恢复原设定", remaining="—")
         channel = self.settings.channel
-        restore_key = "set_current" if channel is CurrentChannel.SEED else "current2"
-        original_current = int(initial[restore_key])
+        original_current = int(initial[channel.setting_key])
         original_temp = round(initial["grating_set_temp"] * 1000)
         self.log(f"尝试恢复{channel.value} {original_current} mA / 光栅温度 {original_temp / 1000:.3f} °C")
         try:
@@ -416,11 +425,10 @@ class ScanRunner:
         except Exception as exc:
             self.log(f"[警告] 恢复光栅温度指令失败：{exc}")
         try:
-            state = self._read(original_current)
-            tolerance = self.settings.current_tol if channel is CurrentChannel.AMPLIFIER else 0
-            if (abs(state[restore_key] - original_current) > tolerance
+            state = self._read()
+            if (state[channel.setting_key] != original_current
                     or state["grating_set_temp"] != original_temp / 1000):
-                raise OSError("回读值与测试前不一致")
+                raise OSError("设定值与测试前不一致")
             self.log(f"{channel.value}和光栅温度恢复已回读确认")
         except Exception as exc:
             self.log(f"[警告] 无法确认设备恢复，请检查设备：{exc}")
@@ -662,11 +670,10 @@ class SingleFrequency2GUI(BaseTestGUI):
     def _channel_changed(self) -> None:
         """切换通道时清空上次的电流读数，避免把旧读数标为新通道。"""
         channel = CurrentChannel(self.channel.get())
-        title = f"{channel.value}回读"
+        title = f"{channel.value}实测"
         if self.current_title.cget("text") == title:
             return
         self.current_title.configure(text=title)
-        self.current_caption.configure(text="设置" if channel is CurrentChannel.SEED else "目标")
         self.labels["current"].set("—")
         self.labels["set_current"].set("—")
 
@@ -727,7 +734,7 @@ class SingleFrequency2GUI(BaseTestGUI):
         self.condition.pack(side="right")
         self._metrics(live, [
             ("当前波长", "wave", "target"), ("光栅温度", "temp", "set_temp"),
-            ("种子电流回读", "current", "set_current"),
+            ("种子电流实测", "current", "set_current"),
         ])
 
         logs, header = make_section(right, "运行日志")
@@ -888,8 +895,9 @@ class SingleFrequency2GUI(BaseTestGUI):
                 self.laser.open()
                 state = self.laser.read_status()
                 self.log(f"DFB 通信正常，波长 {state['wavelength']:.4f} nm，"
-                         f"光栅温度 {state['grating_temp']:.3f} °C，种子电流 {state['actual_current']:.0f} mA，"
-                         f"放大器电流回读 {state['current2']:.0f} mA")
+                         f"光栅温度 {state['grating_temp']:.3f} °C，"
+                         f"种子电流设定 {state['set_current']:.0f} / 实测 {state['actual_current']:.0f} mA，"
+                         f"放大器电流设定 {state['set_current2']:.0f} / 实测 {state['current2']:.0f} mA")
         except Exception as exc:
             self.log(f"[错误] {name} {address} 连接失败：{exc}")
             self._disconnect(key)
