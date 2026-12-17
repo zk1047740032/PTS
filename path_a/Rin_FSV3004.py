@@ -35,7 +35,6 @@ from core import (
     BaseTestRunner,
     visa_address,
     clear_directory,
-    append_row_csv,
     write_xy_csv,
     read_instrument_screenshot,
 )
@@ -631,10 +630,22 @@ class RinTest(BaseTestRunner):
         except Exception as e:
             self.log(f"[保存] 生成自动保存路径失败: {e}")
 
-        target_xs = list(CFG.rin.target_freqs)
+        result_text = self._save_result_summary(save_dir)
 
-        """驰誉振荡峰检测"""
-        # 1. 修改检测范围为 1e5 到 3e6 Hz
+        # 判断是否一键测试模式
+        is_one_click = (hasattr(self, 'gui') and self.gui is not None
+                        and getattr(self.gui, '_one_click_test', False))
+
+        if is_one_click:
+            # 一键测试：记录结果到日志，自动关闭图表窗口
+            self.log(f"[RIN结果] {result_text}")
+            root.after(CFG.timing.auto_close_short_ms, root.destroy)
+        else:
+            # 手动模式：弹窗显示结果
+            messagebox.showinfo("指定点的RIN值", result_text, parent=root)
+
+    def _save_result_summary(self, save_dir: Optional[str]) -> str:
+        """将振荡峰和指定频点写入图像保存目录，返回弹窗和日志共用的结果文本。"""
         relax_start = CFG.rin.relax_start_hz
         relax_stop = CFG.rin.relax_stop_hz
 
@@ -681,31 +692,31 @@ class RinTest(BaseTestRunner):
                 highest_rin = float(masked_ys[max_idx])
                 peak_freq = float(masked_freqs[max_idx])
 
-        # 拼接弹窗文本（显示峰值及若干指定频点的值）
-        result_text = f"驰豫振荡峰 ({int(relax_start):d} - {int(relax_stop):d} Hz): {highest_rin:.3f} dBc/Hz @ {peak_freq:.0f} Hz\n\n"
-        for tx in target_xs:
-            if len(self.ddx) == 0:
-                continue
-            idx = np.argmin(np.abs(np.array(self.ddx) - tx))
-            x_val = self.ddx[idx]
-            y_val = self.ddy[idx]
-            # 处理无效值显示
-            if not np.isfinite(y_val):
-                result_text += f"x={x_val:.0f} Hz 时, y=无效数据\n"
-            else:
-                result_text += f"x={x_val:.0f} Hz 时, y={y_val:.3f} dBc/Hz\n"
+        peak_hz = f"{peak_freq:.0f}"
+        peak_rin = f"{highest_rin:.3f}"
+        rows = [
+            ["项目", "频率(Hz)", "RIN(dBc/Hz)", "搜索起始频率(Hz)", "搜索截止频率(Hz)"],
+            ["弛豫振荡峰", peak_hz, peak_rin, int(relax_start), int(relax_stop)],
+        ]
+        result_text = f"驰豫振荡峰 ({int(relax_start)} - {int(relax_stop)} Hz): {peak_rin} dBc/Hz @ {peak_hz} Hz\n\n"
+        for tx in CFG.rin.target_freqs:
+            idx = np.argmin(np.abs(freqs - tx))
+            hz = f"{freqs[idx]:.0f}"
+            valid = np.isfinite(ys[idx])
+            rin = f"{ys[idx]:.3f}" if valid else "无效数据"
+            rows.append(["指定频点", hz, rin, "", ""])
+            unit = " dBc/Hz" if valid else ""
+            result_text += f"x={hz} Hz 时, y={rin}{unit}\n"
 
-        # 判断是否一键测试模式
-        is_one_click = (hasattr(self, 'gui') and self.gui is not None
-                        and getattr(self.gui, '_one_click_test', False))
-
-        if is_one_click:
-            # 一键测试：记录结果到日志，自动关闭图表窗口
-            self.log(f"[RIN结果] {result_text}")
-            root.after(CFG.timing.auto_close_short_ms, root.destroy)
-        else:
-            # 手动模式：弹窗显示结果
-            messagebox.showinfo("指定点的RIN值", result_text, parent=root)
+        if save_dir:
+            result_path = os.path.join(save_dir, "rin_result.csv")
+            try:
+                with open(result_path, "w", newline="", encoding="utf-8-sig") as f:
+                    csv.writer(f).writerows(rows)
+                self.log(f"[保存] RIN测试结果: {result_path}")
+            except (OSError, csv.Error) as e:
+                self.log(f"[保存] RIN测试结果保存失败: {result_path}，{e}")
+        return result_text
 
 
 # =========================================================================
