@@ -130,6 +130,41 @@ class ChannelTest(unittest.TestCase):
                 self.assertEqual(self.writes, [(cmd, 301), (cmd, original)])
                 self.assertEqual(self.temp, 28600)
 
+    def test_hold_only_checks_changed_quantity(self) -> None:
+        """另一实测量一直越界也能保持，只有本段调节量越界才重新累计三次。"""
+        for channel in sf.CurrentChannel:
+            for change_current in (False, True):
+                with self.subTest(channel=channel, change_current=change_current):
+                    cfg = replace(self.settings, channel=channel, currents=(600,), current_tol=3,
+                                  temp_hold=2, current_hold=2, timeout=15)
+                    runner = self._runner(cfg)
+                    runner.temperatures = (50547,)
+                    step = sf.Step(600, 0, "变流" if change_current else "变温", change_current)
+                    runner.stage = step.direction
+                    good = {"grating_set_temp": 50.547, channel.setting_key: 600,
+                            "grating_temp": 50.608 if change_current else 50.515,
+                            channel.readback_key: 602 if change_current else 604}
+                    bad = dict(good, grating_temp=50.608, **{channel.readback_key: 604})
+                    # 第 3 秒开始保持，第 4 秒越界，第 7 秒重新计时，第 9 秒完成。
+                    samples = [good] * 3 + [bad] + [good] * 5
+                    times = [0] + [t for t in range(1, 10) for _ in range(2)]
+                    with patch.object(runner, "_read", side_effect=samples) as read, \
+                            patch.object(runner, "_checkpoint", side_effect=times):
+                        self.assertEqual(runner._wait_for_target(step), good)
+                    self.assertEqual(read.call_count, 9)
+                    logs = [call.args[0] for call in runner.log.call_args_list]
+                    self.assertEqual(sum("连续 3 次到位" in line for line in logs), 2)
+                    warning, = [line for line in logs if "保持期间超出容差" in line]
+                    self.assertIn("已保持 1.0/2 s", warning)
+                    if change_current:
+                        self.assertIn(f"{channel.value}回读 604 mA", warning)
+                        self.assertIn("597～603 mA", warning)
+                        self.assertNotIn("光栅温度", warning)
+                    else:
+                        self.assertIn("光栅温度回读 50.608 °C", warning)
+                        self.assertIn("50.497～50.597 °C", warning)
+                        self.assertNotIn("电流", warning)
+
     def test_amplifier_setting_mismatch(self) -> None:
         """实测已到位但设备设定偏差 1 mA 时，仍须中断并恢复原设定。"""
         runner = self._runner(replace(self.settings, channel=sf.CurrentChannel.AMPLIFIER))

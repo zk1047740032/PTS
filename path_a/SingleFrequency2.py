@@ -23,9 +23,9 @@ from serial.tools import list_ports
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from core import BaseTestGUI
+from core import BaseTestGUI, VisaInstrument, visa_address
 from core.config import CFG
-from path_a.SingleFrequency import DFBLaserController, PeakDetector, SingleFrequency
+from path_a.SingleFrequency import DFBLaserController, PeakDetector
 from path_a.peak_preview import BODY, LINE, SMALL, TINT, PeakPreview, PeakScreenshot, make_button, make_section
 from utils.theme import (
     COLOR_ACCENT, COLOR_ACCENT_HOVER, COLOR_BG, COLOR_ENTRY_BORDER, COLOR_LOG_ERROR,
@@ -68,8 +68,8 @@ class ScanSettings:
     currents: Tuple[int, ...]
     temp_tol: float = 0.05
     current_tol: float = 1
-    temp_hold: float = 3
-    current_hold: float = 3
+    temp_hold: float = 1
+    current_hold: float = 1
     timeout: float = 300
     guard: int = 10
     threshold: float = CFG.single_freq.peak_threshold_db
@@ -209,66 +209,191 @@ class ScanLaser(DFBLaserController):
         self._send_grating_temperature(temp)
 
 
-class FullSpanAnalyzer(SingleFrequency):
-    """全频宽扫描，通信错误直接交给测试流程处理。"""
+class FullSpanAnalyzer(VisaInstrument):
+    """4052 频谱分析模式，逐条检查指令，不执行原单频的标记初始化。"""
+
+    ERROR_QUERY = ":SYST:ERR?"
+    MAX_ERROR_READS = 32
+
+    def __init__(self, ip: str, timeout_s: float = 60.0, log: Log = print) -> None:
+        """保存仪器地址、单次通信超时秒数和界面日志回调。"""
+        super().__init__(log_func=log, timeout_ms=int(timeout_s * 1000))
+        self.ip = ip
+        self._io_failed = False
+        self._scan_started = False
+
+    def connect(self) -> bool:
+        """优先使用 VXI-11，失败后尝试 5025，返回是否读到仪器标识。"""
+        for protocol, kind in (("VXI-11", "inst0"), ("TCP Socket 5025", "socket5025")):
+            self.log(f"[频谱仪] 尝试通过 {protocol} 连接 {self.ip}")
+            if not super().connect(visa_address(self.ip, kind=kind), idn=False):
+                self.close()
+                continue
+            self._io_failed = False
+            self._scan_started = False
+            self.inst.encoding = "latin-1"
+            try:
+                self._idn = self._exchange("*IDN?")
+            except OSError:
+                self.close()
+                continue
+            if self._idn:
+                self.log(f"[频谱仪] 已通过 {protocol} 连接：{self._idn}")
+                return True
+            self.log("[警告] 频谱仪 *IDN? 返回空标识")
+            self.close()
+        return False
+
+    def _exchange(self, command: str, context: str = "") -> str:
+        """执行单条写入或完整读回查询，通信异常时立即记录原指令。"""
+        # pyvisa-py 的 VXI-11 后端还可能直接抛出 RPCError，并非 VISA 异常。
+        try:
+            if "?" in command:
+                return self.inst.query(command).strip()
+            self.inst.write(command)
+            return ""
+        except Exception as exc:
+            self._io_failed = True
+            detail = f"频谱仪通信失败 {command}{context}：{exc}"
+            self.log(f"[错误] {detail}")
+            raise OSError(detail) from exc
+
+    @staticmethod
+    def _error_text(reply: str) -> str:
+        """从 VISA 的 latin-1 原始字节还原 UTF-8 或国标编码的仪器错误文本。"""
+        if reply.isascii():
+            return reply
+        try:
+            raw = reply.encode("latin-1")
+        except UnicodeEncodeError:
+            return reply
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return raw.decode("gb18030", errors="replace")
+
+    def _check_errors(self, command: Optional[str] = None) -> None:
+        """读到错误码 0 为止，区分扫描前已有错误和本次指令后返回的错误。"""
+        context = f"（检查 {command}）" if command else "（扫描前）"
+        errors = 0
+        for _ in range(self.MAX_ERROR_READS):
+            reply = self._error_text(self._exchange(self.ERROR_QUERY, context))
+            try:
+                code = int(reply.partition(",")[0])
+            except ValueError as exc:
+                self._io_failed = True
+                detail = f"频谱仪 {self.ERROR_QUERY}{context} 返回格式异常：{reply!r}"
+                self.log(f"[错误] {detail}")
+                raise OSError(detail) from exc
+            if code == 0:
+                if errors and command:
+                    raise OSError(f"频谱仪指令 {command} 后返回 {errors} 条错误")
+                return
+            errors += 1
+            if command:
+                self.log(f"[错误] 频谱仪指令 {command} → {reply}")
+            else:
+                self.log(f"[警告] 频谱仪扫描前已有错误：{reply}")
+        self._io_failed = True
+        detail = f"频谱仪 {self.ERROR_QUERY}{context} 连续 {errors} 次未返回 0，停止查询"
+        self.log(f"[错误] {detail}")
+        raise OSError(detail)
+
+    def write(self, scpi: str) -> None:
+        """写入配置并检查 4052 错误队列，仪器报错时抛出 OSError。"""
+        self._exchange(scpi)
+        self._check_errors(scpi)
+
+    def query(self, scpi: str) -> str:
+        """先收完查询响应再查错，避免错误查询打断迹线传输。"""
+        reply = self._exchange(scpi)
+        self._check_errors(scpi)
+        return reply
+
+    def _expect(self, command: str, accepted: Tuple[str, ...]) -> None:
+        """检查状态回读，异常时给出实际指令、响应和预期值。"""
+        reply = self.query(command).upper()
+        if reply not in accepted:
+            raise OSError(f"频谱仪 {command} 回读 {reply!r}，预期 {'/'.join(accepted)}")
 
     def _sync(self) -> None:
-        if self.query("*OPC?").strip() not in ("1", "+1"):
-            raise OSError("频谱仪未确认操作完成")
+        """等待仪器确认前序操作完成。"""
+        self._expect("*OPC?", ("1", "+1"))
 
     def configure(self) -> None:
         """关闭平均并设置全频宽和分辨率带宽，核实仪器回读。"""
+        self._check_errors()
+        self._scan_started = True
         self.write(":INITiate:CONTinuous OFF")
-        self.write(":ABORt")
-        self.write(":AVERage:STATe OFF")
-        self.write(":FORMat:DATA ASCii")
+        self.write(":TRAC1:TYPE WRITe")
+        self.write(":TRAC1:UPD ON")
+        self.write(":UNIT:POW DBM")
+        self.write(":FORMat:TRACe:DATA ASCii")
+        self.write(":SWE:TYPE:AUTO:RUL DRAN")
         self.write(":SWEep:TIME:AUTO ON")
         self.write(":SENSe:FREQuency:STARt 0")
         self.write(f":SENSe:FREQuency:STOP {STOP_HZ}")
         self.write(f":SENSe:BANDwidth:RESolution {RBW_HZ}")
         self._sync()
-        if self.query(":AVERage:STATe?").strip().upper() not in ("0", "+0", "OFF"):
-            raise OSError("频谱仪平均功能未关闭")
-        for command, expected in (("q_start", 0), ("q_stop", STOP_HZ), ("rbw?", RBW_HZ)):
-            query = self.CMD[command].strip()
-            actual = float(self.query(query))
+        self._expect(":TRAC1:TYPE?", ("WRIT", "WRITE"))
+        for query, expected in ((":SENSe:FREQuency:STARt?", 0), (":SENSe:FREQuency:STOP?", STOP_HZ),
+                                (":SENSe:BANDwidth:RESolution?", RBW_HZ)):
+            actual = self._number(query)
             if not math.isclose(actual, expected, abs_tol=1):
                 raise ValueError(f"{query} 回读 {actual:g} Hz，要求 {expected:g} Hz")
         self.log("频谱仪已设置 0～18 GHz，RBW 100 kHz，平均关闭")
 
     def begin_segment(self) -> None:
         """清除上段数据，确认连续最大保持已启动后才允许改变工况。"""
-        self.write(":TRACe:MODE MAXHold")
-        self.write(":TRACe:CLEar TRACE1")
+        # 4052 手册第 55～56 页：刷新清除上段数据，再切换为最大保持。
+        self.write(":TRAC1:TYPE WRITe")
+        self.write(":TRAC1:TYPE MAXHold")
         self._sync()
         self.write(":INITiate:CONTinuous ON")
-        if self.query(":INITiate:CONTinuous?").strip().upper() not in ("1", "+1", "ON"):
-            raise OSError("频谱仪未进入连续扫描")
-        if not self.query(":TRACe:MODE?").strip().upper().startswith("MAX"):
-            raise OSError("频谱仪未进入最大保持")
+        self._expect(":INITiate:CONTinuous?", ("1", "+1", "ON"))
+        self._expect(":TRAC1:TYPE?", ("MAX", "MAXH", "MAXHOLD"))
+
+    def _number(self, command: str) -> float:
+        """读取数值参数，转换失败时保留原始响应。"""
+        reply = self.query(command)
+        try:
+            return float(reply)
+        except ValueError as exc:
+            raise ValueError(f"频谱仪 {command} 返回非数值：{reply!r}") from exc
 
     def finish_segment(self, side_points: int) -> Tuple[np.ndarray, np.ndarray]:
         """冻结本段并读取真实迹线，拒绝空值、点数错误或无效功率。"""
         self.write(":INITiate:CONTinuous OFF")
         self._sync()
-        count = int(float(self.query(self.CMD["sweep_points?"].strip())))
-        values = np.asarray(self.sa.query_ascii_values(self.CMD["trace_data"].strip()), dtype=float)
+        count = self._number(":SWEep:POINts?")
+        if not count.is_integer() or count <= 0:
+            raise ValueError(f"频谱仪 :SWEep:POINts? 返回无效点数：{count}")
+        reply = self.query(":TRACe:DATA? TRACE1")
+        try:
+            values = np.asarray(reply.removesuffix(",").split(","), dtype=float)
+        except ValueError as exc:
+            raise ValueError("频谱仪 :TRACe:DATA? TRACE1 返回非数值数据") from exc
         if values.size != count or count < 2 * side_points + 1:
-            raise ValueError(f"迹线点数异常，仪器 {count} 点，读取 {values.size} 点，"
+            raise ValueError(f":TRACe:DATA? TRACE1 迹线点数异常，仪器 {count:g} 点，读取 {values.size} 点，"
                              f"按邻域和保护点设置至少需要 {2 * side_points + 1} 点")
         if not np.isfinite(values).all() or (np.abs(values) >= 1e30).any():
-            raise ValueError("频谱仪返回无效功率数据")
-        return np.linspace(0, STOP_HZ, count), values
+            raise ValueError("频谱仪 :TRACe:DATA? TRACE1 返回无效功率数据")
+        return np.linspace(0, STOP_HZ, values.size), values
 
     def end_scan(self) -> None:
-        """清理扫描模式，某条指令失败时仍尝试后续清理。"""
-        if self.sa is None:
+        """正常会话逐条收尾，通信失步后避免继续写入及重复等待超时。"""
+        if not self.is_connected or not self._scan_started:
             return
-        for command in (":INITiate:CONTinuous OFF", ":ABORt", ":TRACe:MODE WRITe"):
+        self._scan_started = False
+        for command in (":INITiate:CONTinuous OFF", ":TRAC1:TYPE WRITe"):
+            if self._io_failed:
+                break
             try:
                 self.write(command)
-            except Exception as exc:
+            except OSError as exc:
                 self.log(f"[警告] 频谱仪清理失败 {command}：{exc}")
+        if self._io_failed:
+            self.log("[警告] 频谱仪通信异常，停止向本次连接发指令，请确认仪器扫描和轨迹状态")
 
 
 class ScanStopped(Exception):
@@ -328,12 +453,31 @@ class ScanRunner:
         return state
 
     def _wait_for_target(self, step: Step, preparing: bool = False) -> Status:
-        """核实设置值，连续三次到位后计时，越界重新累计。"""
+        """准备阶段检查温度和电流，扫描段仅按本段调节量判断到位与保持。"""
         cfg = self.settings
         temp = self.temperatures[step.point] / 1000
+        check_temp = preparing or not step.change_current
+        check_current = preparing or step.change_current
         hold = cfg.current_hold if step.change_current else cfg.temp_hold
         if preparing:
             hold = 0
+
+        def readback_detail(state: Status) -> str:
+            """只列出本阶段参与到位判断的实测量及其允许范围。"""
+            details = []
+            if check_temp:
+                details.append(
+                    f"光栅温度回读 {state['grating_temp']:.3f} °C，目标 {temp:.3f} ± {cfg.temp_tol:g} °C"
+                    f"（允许 {temp - cfg.temp_tol:.3f}～{temp + cfg.temp_tol:.3f} °C）"
+                )
+            if check_current:
+                details.append(
+                    f"{cfg.channel.value}回读 {state[cfg.channel.readback_key]:g} mA，"
+                    f"目标 {step.current} ± {cfg.current_tol:g} mA"
+                    f"（允许 {step.current - cfg.current_tol:g}～{step.current + cfg.current_tol:g} mA）"
+                )
+            return "；".join(details)
+
         deadline = self._checkpoint() + cfg.timeout
         consecutive = 0
         hold_start = None
@@ -341,6 +485,7 @@ class ScanRunner:
             poll_start = self._checkpoint()
             state = self._read()
             now = self._checkpoint()
+            # 两项设定值仍须与下发指令一致，实测波动只影响对应的扫描段。
             setting = state[cfg.channel.setting_key]
             if setting != step.current:
                 raise OSError(
@@ -348,26 +493,26 @@ class ScanRunner:
                 )
             if state["grating_set_temp"] != temp:
                 raise OSError(f"光栅温度设置回读不符，期望 {temp:.3f} °C，回读 {state['grating_set_temp']:.3f} °C")
-            temp_ok = abs(state["grating_temp"] - temp) <= cfg.temp_tol + 1e-9
-            current = state[cfg.channel.readback_key]
-            current_ok = abs(current - step.current) <= cfg.current_tol
-            reached = current_ok if step.change_current else temp_ok
-            if preparing or (cfg.channel is CurrentChannel.AMPLIFIER and not step.change_current):
-                reached = temp_ok and current_ok
+            reached = (
+                (not check_temp or abs(state["grating_temp"] - temp) <= cfg.temp_tol + 1e-9)
+                and (not check_current or abs(state[cfg.channel.readback_key] - step.current) <= cfg.current_tol)
+            )
             if not reached:
                 if hold_start is not None:
-                    self.log("保持期间超出容差，重新等待到位")
+                    self.log(
+                        f"[警告] {self.stage}，保持期间超出容差，{readback_detail(state)}，"
+                        f"已保持 {now - hold_start:.1f}/{hold:g} s，重新等待到位并计时"
+                    )
                 consecutive = 0
                 hold_start = None
             if hold_start is None and now >= deadline:
-                raise TimeoutError(
-                    f"{cfg.timeout:g} 秒内未到位，{cfg.channel.value}回读 "
-                    f"{current} mA / {state['grating_temp']:.3f} °C"
-                )
+                raise TimeoutError(f"{cfg.timeout:g} 秒内未稳定到位，{readback_detail(state)}")
             if reached:
                 consecutive += 1
                 if consecutive == 3:
                     hold_start = now
+                    action = f"，开始保持 {hold:g} s" if hold else ""
+                    self.log(f"{self.stage}，连续 3 次到位，{readback_detail(state)}{action}")
             if hold_start is None:
                 self.update(state=f"等待到位  {consecutive}/3", remaining="—")
             else:
@@ -442,7 +587,7 @@ class ScanRunner:
             if self.laser.serial is None or not self.laser.serial.is_open:
                 self.laser.open()
             self._checkpoint()
-            if self.analyzer.sa is None and not self.analyzer.connect():
+            if not self.analyzer.is_connected and not self.analyzer.connect():
                 raise OSError("频谱仪连接失败")
             self._checkpoint()
             self.stage = "校验设备参数"
@@ -655,7 +800,8 @@ class SingleFrequency2GUI(BaseTestGUI):
         ])
         tk.Frame(stability, bg=COLOR_WHITE, height=dpix(7)).pack()
         self._field_row(stability, [
-            ("temp_hold", "温度保持时间 (s)", "3"), ("current_hold", "电流保持时间 (s)", "3"),
+            ("temp_hold", "温度保持时间 (s)", str(ScanSettings.temp_hold)),
+            ("current_hold", "电流保持时间 (s)", str(ScanSettings.current_hold)),
         ], columns=3)
 
         peaks, _ = make_section(self.options, "峰值检测")
