@@ -16,6 +16,8 @@ import csv
 import os
 import time
 
+from core.config import RIN_DC_FAILED, RIN_REPORT_DIR
+
 
 def _read_csv_cell(filepath, row_idx, col_idx, cast=float, fallback=""):
     """
@@ -120,6 +122,8 @@ def assemble_report_data():
 
     :return: dict, 可直接传给 template_generator.generate_report()
     """
+    # 自动读取 DC 失败时没有启动扫频，目录中仍可能有上一轮的图片和积分值。
+    dc_failed = RIN_DC_FAILED.exists()
     return {
         # ---- 项目信息 ----
         "text_date": time.strftime("%Y/%m/%d"),
@@ -156,9 +160,9 @@ def assemble_report_data():
 
 
         # ---- Fig.1 相对强度噪声 (Rin) ----
-        "img_rin": r"C:\PTS\zhongzi\Rin\FSV3004\Rin.png",
-        "text_rin": _read_csv_cell(
-            r"C:\PTS\zhongzi\Rin\FSV3004\rin_figure2_max.csv",
+        "img_rin": "" if dc_failed else str(RIN_REPORT_DIR / "Rin.png"),
+        "text_rin": "(未读取到 DC 电压)" if dc_failed else _read_csv_cell(
+            RIN_REPORT_DIR / "rin_figure2_max.csv",
             row_idx=0, col_idx=0, cast=float, fallback="(未读取到积分数据)",
         ),
 

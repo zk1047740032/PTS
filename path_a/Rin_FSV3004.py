@@ -13,9 +13,11 @@ from __future__ import annotations  # 启用延迟类型注解
 import os  # 文件和目录操作
 import time  # 时间相关操作
 import csv  # CSV文件读写
+import ipaddress
+import math
 import threading  # 多线程支持
 import traceback  # 异常追踪
-from typing import List, Optional, Any, Dict  # 类型注解
+from typing import Any, Callable, Dict, List, Optional
 import numpy as np  # 数值计算
 import matplotlib  # 绘图库
 matplotlib.use('TkAgg')  # 设置matplotlib后端为TkAgg
@@ -38,7 +40,7 @@ from core import (
     write_xy_csv,
     read_instrument_screenshot,
 )
-from core.config import CFG
+from core.config import CFG, RIN_DC_FAILED, RIN_REPORT_DIR
 from utils.theme import (COLOR_SUCCESS, COLOR_WHITE, COLOR_LOG_ERROR, COLOR_ACCENT,
                          COLOR_WARNING, COLOR_BG, FONT_FAMILY, FONT_SIZE_TITLE, FONT_SIZE_HEADING)
 
@@ -56,6 +58,44 @@ def default_logger(msg: str):
 # =========================================================================
 # 第一层：仪器控制 —— 纯 SCPI 通信
 # =========================================================================
+def read_rin_dc(ip: str, stop_flag: threading.Event, log: Callable[[str], None]) -> float:
+    """读取 DS1104Z 的 CH1 直流平均电压（V）。停止或测量无效时抛出异常。"""
+    try:
+        address = ipaddress.IPv4Address(ip)
+    except ValueError as exc:
+        raise ValueError(f"示波器 IP 地址无效：{ip or '未填写'}") from exc
+
+    scope = VisaInstrument(log_func=log, timeout_ms=CFG.timing.visa_short_ms)
+    try:
+        log(f"[示波器] 正在连接 {address}，读取 CH1 直流平均电压")
+        if not scope.connect(visa_address(str(address), kind="inst0"), idn=True):
+            raise ConnectionError(f"无法连接示波器 {address}")
+        log(f"[示波器] {scope.idn}")
+        if "DS1104Z" not in (scope.idn or "").upper():
+            raise ValueError(f"请核对示波器地址，设备标识为 {scope.idn}")
+        if stop_flag.is_set():
+            raise InterruptedError("已停止读取 DC")
+        scope.write(":CHAN1:DISP ON")
+        scope.write(":CHAN1:COUP DC")
+        scope.write(":RUN")
+        if stop_flag.wait(1.0):
+            raise InterruptedError("已停止读取 DC")
+        if scope.query(":CHAN1:COUP?").strip().upper() != "DC":
+            raise ValueError("CH1 未切换到直流耦合")
+        raw = scope.query(":MEAS:ITEM? VAVG,CHAN1").strip()
+        log(f"[示波器] CH1 VAVG 原始读数：{raw}")
+        try:
+            voltage = float(raw)
+        except ValueError as exc:
+            raise ValueError(f"CH1 电压返回格式无效：{raw!r}") from exc
+        # RIGOL 无效测量可能返回 9.9E+37 或 9.91E+37，不能用作 RIN 分母。
+        if not math.isfinite(voltage) or not 0 < voltage < 1e37:
+            raise ValueError(f"CH1 直流平均电压无效：{raw} V")
+        return voltage
+    finally:
+        scope.close()
+
+
 class FSV3004Instrument(VisaInstrument):
     """
     FSV3004 频谱分析仪控制器（纯 SCPI 通信）
@@ -321,8 +361,8 @@ class RinTest(BaseTestRunner):
     def prepare(self):
         """清空电脑本地数据文件夹"""
         self.log("[初始化] 正在清空电脑本地数据文件夹...")
-        local_dir = r"C:\PTS\zhongzi\Rin\FSV3004"
-        clear_directory(local_dir, log_func=self.log)
+        # 新测量清理旧结果时一并移除上次 DC 失败标记。
+        clear_directory(str(RIN_REPORT_DIR), log_func=self.log)
         self.log("[初始化] 文件夹清理完成。")
 
     def connect(self) -> bool:
@@ -947,25 +987,29 @@ class RinGUI(BaseTestGUI):
     def __init__(self, parent=None):
         super().__init__(parent, title="Rin_FSV3004 - 独立模式",
                          geometry="1170x630", icon="PreciLasers.ico")
-        # 独立模式下窗口居中（集成模式由父容器决定布局，不居中）
-        if parent is None:
-            self.set_center(1170, 330)
-
         self.root.configure(bg=COLOR_BG)
 
         # 默认参数（保留原脚本默认路径/IP）
         self.params = {
             "osa_ip": CFG.network.fsv3004_rin,
+            "scope_ip": CFG.network.rin_scope,
             #"osa_port": 5025,
             "save_path": str(CFG.dirs.rin_fsv3004),
             "dc_initial": CFG.rin.dc_initial
         }
         self.entries: Dict[str, tk.Entry] = {}
+        self.dc_mode = tk.StringVar(self.root, value=CFG.rin.dc_mode)
+        self.manual_dc = tk.StringVar(self.root, value=str(self.params["dc_initial"]))
+        self.measured_dc = tk.StringVar(self.root)
+        self.on_dc_error: Optional[Callable[[str], None]] = None
         self.worker_thread: Optional[threading.Thread] = None
         self.running_task: Optional[str] = None
         self._active_test: Optional[BaseTestRunner] = None  # 当前运行的测试实例，供停止按钮使用
 
         self.create_widgets()
+        if parent is None:
+            self.root.update_idletasks()
+            self.set_center(1170, max(330, self._controls.winfo_reqheight() + 12))
 
     def set_center(self, width: int, height: int):
         screenwidth = self.root.winfo_screenwidth()
@@ -985,17 +1029,32 @@ class RinGUI(BaseTestGUI):
 
         # 左侧容器 - 用于容纳参数设置框和按钮，形成一个整体
         left_frame = tk.Frame(main_container, bg=COLOR_BG)
+        self._controls = left_frame
         left_frame.grid(row=0, column=0, sticky="n", padx=(0, 5))
 
         # --- 参数设置 --- (左侧容器内) - 固定大小，不随窗口拉伸
         param_frame = tk.LabelFrame(left_frame, text="参数设置", padx=10, pady=10, bg=COLOR_BG)
         param_frame.pack(fill=tk.X, padx=0, pady=0)
 
-        # IP / port / 保存路径
-        self._add_param_entry(param_frame, "osa_ip", "IP地址:", self.params["osa_ip"], row=0)
-        self._add_param_entry(param_frame, "dc_value", "DC值:", str(self.params["dc_initial"]), row=1)
-        #self._add_param_entry(param_frame, "osa_port", "端口:", str(self.params["osa_port"]), row=1)
-        self._add_param_entry(param_frame, "save_path", "保存路径:", self.params["save_path"], row=2)
+        self._add_param_entry(param_frame, "osa_ip", "频谱仪 IP:", self.params["osa_ip"], row=0)
+        self._add_param_entry(param_frame, "scope_ip", "示波器 IP:", self.params["scope_ip"], row=1)
+        self._add_param_entry(param_frame, "dc_value", "DC 值 (V):", row=2)
+        self._add_param_entry(param_frame, "save_path", "保存路径:", self.params["save_path"], row=3)
+
+        tk.Label(param_frame, text="电压:", anchor="e", width=10, bg=COLOR_BG).grid(
+            row=4, column=0, sticky="e", padx=4, pady=4)
+        modes = tk.Frame(param_frame, bg=COLOR_BG)
+        modes.grid(row=4, column=1, sticky="w", padx=4, pady=3)
+        self.dc_checks: List[tk.Checkbutton] = []
+        for mode, label in (("自动读取", "自动"), ("手动输入", "手动")):
+            check = tk.Checkbutton(
+                modes, text=label, variable=self.dc_mode, onvalue=mode, offvalue="",
+                command=lambda choice=mode: self._select_dc_mode(choice), bg=COLOR_BG,
+                activebackground=COLOR_BG, cursor="hand2",
+            )
+            check.pack(side=tk.LEFT, padx=(0, 18))
+            self.dc_checks.append(check)
+        self._select_dc_mode(self.dc_mode.get())
 
         # --- 按钮区域 --- (左侧容器内，参数设置框下方，居中显示)
         btn_frame = tk.Frame(left_frame, bg=COLOR_BG)
@@ -1050,6 +1109,20 @@ class RinGUI(BaseTestGUI):
         main_container.grid_columnconfigure(0, weight=0)  # 参数设置列固定大小
         main_container.grid_columnconfigure(1, weight=1)  # 日志框列可以扩展
         main_container.grid_rowconfigure(0, weight=1)     # 第一行可以扩展
+
+    def _select_dc_mode(self, mode: str) -> None:
+        """保持两个勾选框互斥，分别保留手动值和本次实测值。"""
+        auto = mode == "自动读取"
+        self.dc_mode.set("自动读取" if auto else "手动输入")
+        busy = self.running_task == "rin"
+        for check in self.dc_checks:
+            check.configure(state=tk.DISABLED if busy else tk.NORMAL)
+        self.entries["scope_ip"].configure(
+            state=tk.NORMAL if auto and not busy else tk.DISABLED, disabledbackground="#E6E6E6")
+        self.entries["dc_value"].configure(
+            textvariable=self.measured_dc if auto else self.manual_dc,
+            state=tk.DISABLED if auto or busy else tk.NORMAL,
+            disabledbackground="#E6E6E6", disabledforeground="#454545")
 
     def _add_param_entry(self, parent, key, label, default="", row=0, browse=None):
         tk.Label(parent, text=label, anchor="e", width=10, bg=COLOR_BG).grid(row=row, column=0, sticky="e", padx=4, pady=4)
@@ -1123,66 +1196,84 @@ class RinGUI(BaseTestGUI):
         except Exception as e:
             self.log(f"[连接] 失败: {e}")
 
-    def start_rin(self):
-        """
-        开始RIN测量任务
-        在后台线程中运行RIN测量序列
-        """
+    def start_rin(self) -> None:
+        """在主线程固定本次参数，自动模式先在后台读取 CH1，再启动频谱测量。"""
         if self.running_task:
             messagebox.showwarning("警告", "已有任务在运行")
             return
-        p = self.get_params()
-        # DC 值在主线程弹窗输入（保留原行为）
-        try:
-            dc_input = float(self.entries["dc_value"].get())
-            dc_for_ra = dc_input / 2.0
-            self.log(f"[参数] DC 输入值 = {dc_input:.2f}，内部使用值 = {dc_for_ra:.2f}")
-        except Exception:
-            messagebox.showwarning("警告", "DC 值输入无效，将使用默认 2.40V")
-            dc_for_ra = CFG.rin.dc_internal
-
-        # 创建仪器 + 测试实例
-        inst = FSV3004Instrument(log_func=self.log)
-        test = RinTest(gui=self, log_func=self.log)
-        test.instrument = inst
-        test.dc_value = dc_for_ra
-        # 把 GUI 中的保存目录传给测试实例，供 visualize_data 使用
-        try:
-            test.save_path = p.get("save_path") or self.params.get("save_path")
-        except Exception:
-            test.save_path = None
-        test.ui_root = self.root
-
-        self._active_test = test
-
-        # run in background thread
-        def target():
+        params = self.get_params()
+        auto = self.dc_mode.get() == "自动读取"
+        scope_ip = self.entries["scope_ip"].get().strip()
+        if auto:
+            self.measured_dc.set("")
+        else:
             try:
-                self.running_task = "rin"
-                self.btn_rin.config(state=tk.DISABLED)
-                self.btn_bg.config(state=tk.DISABLED)
-                self.btn_connect.config(state=tk.DISABLED)
-                self.btn_stop.config(state=tk.NORMAL)
-                test.stop_flag.clear()
+                manual_dc = float(self.manual_dc.get())
+            except ValueError:
+                messagebox.showwarning("警告", "DC 值输入无效，将使用默认 2.40V")
+                manual_dc = CFG.rin.dc_internal * 2.0
+
+        test = RinTest(gui=self, log_func=self.log)
+        test.save_path = params["save_path"]
+        test.ip_address = params["osa_ip"]
+        test.ui_root = self.root
+        self.stop_flag.clear()
+        self._active_test = test
+        self.running_task = "rin"
+        self._select_dc_mode(self.dc_mode.get())
+        for button in (self.btn_rin, self.btn_bg, self.btn_seed, self.btn_connect):
+            button.config(state=tk.DISABLED)
+        self.btn_stop.config(state=tk.NORMAL)
+
+        def target() -> None:
+            """测量前完成 DC 换算，获取失败时禁止进入清理目录和扫频流程。"""
+            error = ""
+            try:
+                if auto:
+                    try:
+                        dc_input = read_rin_dc(scope_ip, test.stop_flag, self.log)
+                    except Exception as exc:
+                        error = f"RIN 已停止，自动读取 DC 失败：{exc}"
+                        try:
+                            RIN_DC_FAILED.parent.mkdir(parents=True, exist_ok=True)
+                            RIN_DC_FAILED.touch()
+                        except OSError as file_error:
+                            error += f"。未能标记旧结果，请勿使用原报告数据：{file_error}"
+                        self.log(f"[错误] {error}")
+                        return
+                    self.root.after(0, self.measured_dc.set, str(dc_input))
+                else:
+                    dc_input = manual_dc
+                if test.stop_flag.is_set():
+                    self.log("[主] RIN 测试已停止")
+                    return
+                test.dc_value = dc_input / 2.0
+                self.log(f"[参数] DC 输入值 = {dc_input:g} V，内部使用值 = {test.dc_value:g} V")
+                test.instrument = FSV3004Instrument(log_func=self.log)
                 test.run()
-            except Exception as e:
-                self.log(f"[线程异常] {e}\n{traceback.format_exc()}")
+            except Exception as exc:
+                self.log(f"[线程异常] {exc}\n{traceback.format_exc()}")
             finally:
-                try:
-                    self.btn_rin.config(state=tk.NORMAL)
-                    self.btn_bg.config(state=tk.NORMAL)
-                    self.btn_connect.config(state=tk.NORMAL)
-                    self.btn_stop.config(state=tk.DISABLED)
-                except Exception:
-                    pass
-                self.running_task = None
-                self._active_test = None
-                # 一键测试模式：自动关闭窗口，触发进程退出
-                self.auto_close(2000)
+                self.root.after(0, self._finish_rin, error)
 
         self.worker_thread = threading.Thread(target=target, daemon=True)
         self.worker_thread.start()
         self.log("[主] RIN 测试线程已启动")
+
+    def _finish_rin(self, error: str) -> None:
+        """恢复控件。单项测试弹窗提示，一键测试将错误交给平台并自动退出。"""
+        self.running_task = None
+        self._active_test = None
+        self._select_dc_mode(self.dc_mode.get())
+        for button in (self.btn_rin, self.btn_bg, self.btn_seed, self.btn_connect):
+            button.config(state=tk.NORMAL)
+        self.btn_stop.config(state=tk.DISABLED)
+        if self._one_click_test:
+            self.auto_close(2000)
+            if error and self.on_dc_error:
+                self.on_dc_error(error)
+        elif error and not self.stop_flag.is_set():
+            messagebox.showerror("RIN 测试", error, parent=self.root)
 
     # 开始底噪（线程）
     def start_background(self):
@@ -1363,5 +1454,7 @@ if __name__ == "__main__":
     程序主入口
     创建并运行RIN测量GUI应用程序
     """
+    from utils.config_params_panel import apply_user_overrides_to_cfg
+    apply_user_overrides_to_cfg()
     gui = RinGUI()
     gui.run()

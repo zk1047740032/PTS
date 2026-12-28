@@ -71,6 +71,7 @@ PARAM_SCHEMA: OrderedDict[str, OrderedDict[str, list[tuple[str, str]]]] = Ordere
             ("network.sig_gen_wavelength", "信号发生器 (PZT调制)"),
             ("network.sig_gen_timedomain", "信号发生器 (时域)"),
             ("network.scope",              "示波器 (时域)"),
+            ("network.rin_scope",          "示波器 (RIN)"),
             ("network.osa",                "光谱仪 (信噪比)"),
         ]),
         ("USB 设备", [
@@ -119,7 +120,8 @@ PARAM_SCHEMA: OrderedDict[str, OrderedDict[str, list[tuple[str, str]]]] = Ordere
     # ======================== RIN (path_a/Rin_FSV3004.py) ========================
     ("RIN", OrderedDict([
         ("RIN 测量 — DC / 放大", [
-            ("rin.dc_initial",  "DC值"),
+            ("rin.dc_mode",     "DC 获取模式"),
+            ("rin.dc_initial",  "手动 DC 值 (V)"),
             ("rin.amplification", "放大倍数"),
         ]),
         ("RIN 测量 — 弛豫振荡峰值搜索", [
@@ -673,7 +675,14 @@ class ConfigParamsPanel:
         current_val = get_cfg_value(key)
 
         # 多行文本参数使用 Text 控件
-        if "\n" in current_val or key == "wavelength.sweep_text":
+        if key == "rin.dc_mode":
+            var = tk.StringVar(row, value=current_val)
+            ttk.Combobox(row, textvariable=var, values=("手动输入", "自动读取"),
+                         state="readonly", font=(FONT_FAMILY, FONT_SIZE_BODY)
+                         ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10), pady=3)
+            self._entry_vars[key] = var
+            self._widget_types[key] = "entry"
+        elif "\n" in current_val or key == "wavelength.sweep_text":
             text_frame = tk.Frame(row, bg=row_bg)
             text_frame.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10), pady=3)
 

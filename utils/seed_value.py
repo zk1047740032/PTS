@@ -1,11 +1,14 @@
 """种子激光器参数查询工具
 通过 RS-485 串口直连，点击查询按钮单次查询并显示参数。
 """
+from __future__ import annotations
+
 import functools
 import threading
 import tkinter as tk
 from tkinter import ttk, messagebox
 from datetime import datetime
+from typing import Dict, Optional
 
 import serial
 import serial.tools.list_ports
@@ -20,7 +23,7 @@ from utils.theme import (
     COLOR_ACCENT, COLOR_ACCENT_HOVER, COLOR_SUCCESS,
     COLOR_LOG_ERROR,
     FONT_FAMILY, FONT_SIZE_HEADING, FONT_SIZE_BODY, FONT_SIZE_SMALL, FONT_SIZE_CAPTION,
-    PADDING_SECTION,
+    PADDING_SECTION, dpix,
 )
 
 # ===============  DFB 种子激光器 RS-485 串口控制  ===============
@@ -156,7 +159,7 @@ _ROW_BG_ODD  = "#F8F9FB"       # 极浅灰蓝
 class SeedParamsPanel:
     """种子参数查询面板 — 嵌入到 Toplevel 弹窗中使用"""
 
-    def __init__(self, parent):
+    def __init__(self, parent: tk.Misc) -> None:
         """
         参数:
             parent: 父容器（通常是 Toplevel 或 Frame）
@@ -167,10 +170,48 @@ class SeedParamsPanel:
         self._build_ui()
 
     # ---------- UI 构建 ----------
-    def _build_ui(self):
-        # 主容器
-        main = tk.Frame(self.parent, bg=COLOR_BG)
-        main.pack(fill=tk.BOTH, expand=True)
+    def _build_ui(self) -> None:
+        """先给操作栏留出空间，剩余区域按需滚动。"""
+        self._build_footer()
+        viewport = tk.Frame(self.parent, bg=COLOR_BG)
+        viewport.pack(fill=tk.BOTH, expand=True)
+        canvas = tk.Canvas(viewport, bg=COLOR_BG, highlightthickness=0, bd=0)
+        scrollbar = ttk.Scrollbar(viewport, orient=tk.VERTICAL, command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        main = tk.Frame(canvas, bg=COLOR_BG)
+        content = canvas.create_window(0, 0, window=main, anchor="nw")
+        self._build_content(main)
+        main.update_idletasks()
+        canvas.configure(width=main.winfo_reqwidth() + scrollbar.winfo_reqwidth(),
+                         height=main.winfo_reqheight())
+
+        def sync_view(event: tk.Event) -> None:
+            """跟随窗口宽度排版，仅在正文溢出时显示滚动条。"""
+            width = canvas.winfo_width()
+            height = main.winfo_reqheight()
+            canvas.itemconfigure(content, width=width)
+            canvas.configure(scrollregion=(0, 0, width, height))
+            if height > canvas.winfo_height():
+                if not scrollbar.winfo_manager():
+                    scrollbar.pack(side=tk.RIGHT, fill=tk.Y, before=canvas)
+            elif scrollbar.winfo_manager():
+                scrollbar.pack_forget()
+                canvas.yview_moveto(0)
+
+        def scroll(event: tk.Event) -> Optional[str]:
+            """仅在当前弹窗内滚动，保留串口下拉框的滚轮行为。"""
+            if scrollbar.winfo_manager() and event.widget != self.com_port:
+                canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+                return "break"
+            return None
+
+        canvas.bind("<Configure>", sync_view)
+        main.bind("<Configure>", sync_view)
+        self.parent.winfo_toplevel().bind("<MouseWheel>", scroll, add="+")
+
+    def _build_content(self, main: tk.Frame) -> None:
+        """在可滚动区构建标题、连接设置和参数卡片。"""
 
         # ---- 标题栏 ----
         header = tk.Frame(main, bg=COLOR_BG)
@@ -240,17 +281,16 @@ class SeedParamsPanel:
 
         # 左侧：状态 + 错误信息
         status_left = tk.Frame(btn_row, bg=COLOR_CARD_BG)
-        status_left.pack(side=tk.LEFT, padx=(10, 0))
 
         self.status_label = tk.Label(status_left, text='● 就绪',
                                       font=(FONT_FAMILY, FONT_SIZE_SMALL),
                                       fg=COLOR_TEXT_MUTED, bg=COLOR_CARD_BG)
-        self.status_label.pack(side=tk.LEFT)
+        self.status_label.pack(anchor="w")
 
         self.error_label = tk.Label(status_left, text='',
                                      font=(FONT_FAMILY, FONT_SIZE_SMALL),
                                      fg=COLOR_LOG_ERROR, bg=COLOR_CARD_BG)
-        self.error_label.pack(side=tk.LEFT, padx=(8, 0))
+        self.error_label.configure(wraplength=dpix(180), justify=tk.LEFT)
 
         # 右侧：查询按钮
         self.btn_query = tk.Button(btn_row, text='查询',
@@ -261,6 +301,7 @@ class SeedParamsPanel:
                                     relief="flat", bd=0, padx=16, pady=4,
                                     command=self._on_query, cursor="hand2")
         self.btn_query.pack(side=tk.RIGHT, padx=(0, 10))
+        status_left.pack(side=tk.LEFT, padx=(10, 0))
 
         # ==== 卡片 2：系统信息 ====
         sys_card = tk.Frame(main, bg=COLOR_CARD_BG,
@@ -293,19 +334,21 @@ class SeedParamsPanel:
             row_bg = _ROW_BG_EVEN if i % 2 == 0 else _ROW_BG_ODD
             self._create_field_row(inner3, key, label, unit, row_bg)
 
-        # ---- 底部操作栏 ----
-        bottom = tk.Frame(main, bg=COLOR_BG)
-        bottom.pack(fill=tk.X, padx=PADDING_SECTION, pady=(8, 14))
+    def _build_footer(self) -> None:
+        """将记录和关闭按钮固定在底部，时间和记录提示分行显示。"""
+        bottom = tk.Frame(self.parent, bg=COLOR_BG)
+        bottom.pack(side=tk.BOTTOM, fill=tk.X, padx=PADDING_SECTION, pady=(8, 14))
+        status = tk.Frame(bottom, bg=COLOR_BG)
 
         self.update_time_var = tk.StringVar(value='上次查询: --')
-        tk.Label(bottom, textvariable=self.update_time_var,
+        tk.Label(status, textvariable=self.update_time_var,
                  font=(FONT_FAMILY, FONT_SIZE_CAPTION),
-                 fg=COLOR_TEXT_MUTED, bg=COLOR_BG).pack(side=tk.LEFT, pady=(4, 0))
+                 fg=COLOR_TEXT_MUTED, bg=COLOR_BG).pack(anchor="w")
 
         self._record_hint = tk.StringVar(value='')
-        tk.Label(bottom, textvariable=self._record_hint,
+        tk.Label(status, textvariable=self._record_hint,
                  font=(FONT_FAMILY, FONT_SIZE_CAPTION),
-                 fg=COLOR_SUCCESS, bg=COLOR_BG).pack(side=tk.LEFT, padx=(10, 0), pady=(4, 0))
+                 fg=COLOR_SUCCESS, bg=COLOR_BG).pack(anchor="w")
 
         close_btn = tk.Button(bottom, text="关闭",
                                font=(FONT_FAMILY, FONT_SIZE_BODY),
@@ -323,6 +366,7 @@ class SeedParamsPanel:
                                 relief="flat", bd=0, padx=16, pady=5,
                                 command=self._do_record, cursor="hand2")
         record_btn.pack(side=tk.RIGHT, padx=6)
+        status.pack(side=tk.LEFT)
 
     def _build_card_header(self, card: tk.Frame, title: str):
         """构建卡片标题栏：左侧强调条 + 标题 + 细分隔线"""
@@ -393,7 +437,7 @@ class SeedParamsPanel:
         self._querying = True
         self.btn_query.config(state='disabled', text='查询中...')
         self.status_label.config(text='● 查询中...', fg='#F2994A')
-        self.error_label.config(text='')
+        self._show_error('')
 
         completed = threading.Event()  # 防止超时回调与工作线程竞态
 
@@ -429,18 +473,27 @@ class SeedParamsPanel:
 
         threading.Thread(target=run_with_timeout, daemon=True).start()
 
-    def _on_query_success(self, sys_info: dict | None, realtime: dict | None):
+    def _show_error(self, message: str) -> None:
+        """在状态下方折行显示错误，避免遮挡查询按钮。"""
+        self.error_label.configure(text=message)
+        if message:
+            self.error_label.pack(anchor="w")
+        else:
+            self.error_label.pack_forget()
+
+    def _on_query_success(self, sys_info: Optional[Dict[str, float]],
+                          realtime: Optional[Dict[str, float]]) -> None:
         """查询成功，更新系统信息和实时参数"""
         # 综合状态判断
         if sys_info is not None and realtime is not None:
             self.status_label.config(text='● 已连接（查询完成）', fg=COLOR_SUCCESS)
-            self.error_label.config(text='')
+            self._show_error('')
         elif sys_info is not None:
             self.status_label.config(text='● 部分成功', fg='#F2994A')
-            self.error_label.config(text='实时查询无响应')
+            self._show_error('实时查询无响应')
         else:
             self.status_label.config(text='● 部分成功', fg='#F2994A')
-            self.error_label.config(text='系统信息查询无响应')
+            self._show_error('系统信息查询无响应')
 
         # 更新系统信息字段
         for key, _, _ in SYS_INFO_LABELS:
@@ -470,10 +523,10 @@ class SeedParamsPanel:
 
         self.update_time_var.set(f'上次查询: {datetime.now():%H:%M:%S}')
 
-    def _on_query_failed(self, err: str):
+    def _on_query_failed(self, err: str) -> None:
         """查询失败"""
         self.status_label.config(text='● 查询失败', fg=COLOR_LOG_ERROR)
-        self.error_label.config(text=err[:40])
+        self._show_error(err[:40])
 
         for key, _, _ in SYS_INFO_LABELS:
             self.value_vars[key].set('--')

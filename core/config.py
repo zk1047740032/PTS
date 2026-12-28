@@ -20,6 +20,8 @@ from typing import Tuple
 # 项目根数据目录 —— 所有输出子目录从此派生，迁移项目只需改这一处
 # =============================================================================
 _PROJECT_ROOT = Path(r"C:\PTS\zhongzi")
+RIN_REPORT_DIR = _PROJECT_ROOT / "Rin" / "FSV3004"
+RIN_DC_FAILED = RIN_REPORT_DIR / ".rin_dc_failed"
 
 
 # ========================== 仪器 IP 地址 =====================================
@@ -39,6 +41,7 @@ class NetworkInstruments:
 
     # 示波器
     scope:              str = "192.168.7.12"  # TimeDomain 示波器
+    rin_scope:          str = "192.168.7.17"  # RIN 专用 DS1104Z，固定 CH1
 
     # 光谱仪
     osa:                str = "192.168.7.14"  # SpectrumSNR 光谱仪
@@ -81,7 +84,7 @@ class DataDirectories:
     power:         Path = field(default_factory=lambda: _PROJECT_ROOT / "Power")
     wavelength:    Path = field(default_factory=lambda: _PROJECT_ROOT / "WaveLength")
     spectrum_snr:  Path = field(default_factory=lambda: _PROJECT_ROOT / "SpectrumSNR")
-    rin_fsv3004:   Path = field(default_factory=lambda: _PROJECT_ROOT / "Rin" / "FSV3004")
+    rin_fsv3004:   Path = RIN_REPORT_DIR
     line_width:    Path = field(default_factory=lambda: _PROJECT_ROOT / "LineWidth")
     single_freq_1um:   Path = field(default_factory=lambda: _PROJECT_ROOT / "SingleFrequency" / "1.0μm")
     single_freq_1_5um: Path = field(default_factory=lambda: _PROJECT_ROOT / "SingleFrequency" / "1.5μm")
@@ -120,6 +123,7 @@ class RinMeasurementParams:
     sweep_points:      int   = 2001
     dc_internal:        float = 1.20   # RinTest 默认 DC（公式用）
     dc_initial:         float = 2.40   # GUI 显示默认 DC
+    dc_mode:            str = "手动输入"
     amplification:      int   = 14
     # 弛豫振荡峰值搜索
     relax_start_hz:     int   = 100_000

@@ -41,7 +41,6 @@ _BASE_RESULT_H      = 430    # 测试结果弹窗高度
 _BASE_HELP_W        = 666   # 操作说明窗口宽度
 _BASE_HELP_H        = 620    # 操作说明窗口高度
 _BASE_SEED_W        = 330    # 种子参数窗口宽度
-_BASE_SEED_H        = 540    # 种子参数窗口高度
 _BASE_CONFIG_W      = 585    # 配置参数窗口宽度
 _BASE_CONFIG_H      = 620    # 配置参数窗口高度
 _BASE_NETWORK_W     = 337    # 网络配置窗口宽度
@@ -146,6 +145,10 @@ def run_module_process(module_name, start_method, msg_queue, cmd_queue, one_clic
                     except: pass
 
                     method = getattr(app_instance, start_method)
+                    if module_name == "Rin_FSV3004" and not app_instance.running_task:
+                        # 一键测试也可能复用手动打开的窗口，结束后须释放调度等待。
+                        app_instance._one_click_test = True
+                        app_instance.on_dc_error = lambda msg: msg_queue.put((module_name, "error", msg))
                     if module_name == "单频" and not (app_instance.worker and app_instance.worker.is_alive()):
                         # 一键测试会自动关闭单频子进程，预览窗口由主平台持有。
                         app_instance._one_click_test = True
@@ -787,7 +790,7 @@ class IntegratedPlatform:
         y = py + (ph - dh) // 2
         help_window.geometry(f"+{x}+{y}")
 
-    def show_seed_params(self):
+    def show_seed_params(self) -> None:
         """
         显示种子参数查询窗口
 
@@ -796,10 +799,11 @@ class IntegratedPlatform:
             - 用户配置串口号和地址后，点击查询按钮单次查询参数
         """
         from utils.seed_value import SeedParamsPanel
+        from utils.window_layout import fit_dialog
 
         seed_window = tk.Toplevel(self.root)
+        seed_window.withdraw()
         seed_window.title("种子参数")
-        seed_window.geometry(f"{dpix(_BASE_SEED_W)}x{dpix(_BASE_SEED_H)}")
         seed_window.resizable(True, True)
         seed_window.configure(bg=COLOR_BG)
         seed_window.transient(self.root)
@@ -812,17 +816,8 @@ class IntegratedPlatform:
         # 嵌入查询面板（含底部按钮）
         SeedParamsPanel(seed_window)
 
-        # 居中于父窗口
-        seed_window.update_idletasks()
-        pw = self.root.winfo_width()
-        ph = self.root.winfo_height()
-        px = self.root.winfo_x()
-        py = self.root.winfo_y()
-        dw = seed_window.winfo_width()
-        dh = seed_window.winfo_height()
-        x = px + (pw - dw) // 2
-        y = py + (ph - dh) // 2
-        seed_window.geometry(f"+{x}+{y}")
+        fit_dialog(seed_window, self.root, dpix(_BASE_SEED_W))
+        seed_window.deiconify()
 
     def show_config_params(self):
         """
