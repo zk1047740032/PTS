@@ -33,7 +33,7 @@ _FIELDS_EDITABLE = [
 _FIELDS_MEASURED = [
     ("激光器输出功率",      "text_power",             False, "mW",      2),
     ("当前工作波长",       "text_center_wavelength", False, "nm",      2),
-    ("快速频率调谐范围",   "text_PZT_range",         False, "GHz",     2),
+    ("快速频率调谐范围",   "text_PZT_range",         False, "GHz",     1),
     ("相对强度噪声RMS",  "text_rin",               False, "%", 3),
     ("激光线宽(100us积分)", "text_linewidth",         False, "kHz",     2),
     ("光谱信噪比",         "text_SNR",               False, "dB",      2),

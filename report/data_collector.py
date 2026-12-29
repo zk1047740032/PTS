@@ -69,6 +69,14 @@ def _get_wavelength_fields() -> Dict[str, str]:
     }
 
 
+def _floor_pzt_range(value: str) -> float:
+    """将 CSV 中的快速频率调谐范围向下取到 0.5 GHz 的整数倍，供弹窗和报告显示。"""
+    ghz = float(value)
+    if not math.isfinite(ghz) or ghz < 0:
+        raise ValueError("快速频率调谐范围必须是非负有限数值")
+    return math.floor(ghz * 2) / 2
+
+
 def _check_single_freq_result():
     """
     检查单频测试输出目录是否有文件。
@@ -167,7 +175,7 @@ def assemble_report_data():
         "img_PZT": r"C:\PTS\zhongzi\WaveLength\10v.png",
         "text_PZT_range": _read_csv_cell(
             r"C:\PTS\zhongzi\WaveLength\PZT_range.csv",
-            row_idx=1, col_idx=2, cast=float, fallback="(未读取到PZT数据)",
+            row_idx=1, col_idx=2, cast=_floor_pzt_range, fallback="(未读取到PZT数据)",
         ),
 
         # ---- Fig.3 光谱信噪比 ----
