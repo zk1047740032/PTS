@@ -185,10 +185,10 @@ def assemble_report_data():
         ),
 
         # ---- Fig.4 线宽 ----
-        "img_linewidth": r"C:\PTS\zhongzi\LineWidth\image_1000.png",
+        "img_linewidth": r"C:\PTS\zhongzi\LineWidth\image_500.png",
         "text_linewidth": _read_csv_cell(
             r"C:\PTS\zhongzi\LineWidth\ndbdown.csv",
-            row_idx=1, col_idx=0, cast=float, fallback="(未读取到Ndbdown数据)",
+            row_idx=3, col_idx=0, cast=float, fallback="(未读取到Ndbdown数据)",
         ),
 
         # ---- 单频 ----
