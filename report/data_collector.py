@@ -12,9 +12,13 @@
     - Power/        输出功率 & 功率稳定性
 """
 
+from __future__ import annotations
+
 import csv
+import math
 import os
 import time
+from typing import Dict
 
 from core.config import RIN_DC_FAILED, RIN_REPORT_DIR
 
@@ -41,33 +45,29 @@ def _read_csv_cell(filepath, row_idx, col_idx, cast=float, fallback=""):
     except (OSError, ValueError, IndexError):
         return fallback
 
-def _get_waverange():
-    """
-    判断波长调谐范围
-    """
-    wavelength = _read_csv_cell(
-        r"C:\PTS\zhongzi\SeedValue\seedvalue.csv",
-        row_idx=1, col_idx=4, cast=float, fallback="(未读取到电流数据)",
-    )
-    if not isinstance(wavelength, (int, float)):
-        # 文件缺失时 fallback 为字符串，直接返回占位文本，避免 str 与 int 比较报错
-        return wavelength
-    if wavelength < 1200: return f"{wavelength-0.35:.2f} ~ {wavelength+0.35:.2f}"
-    else: return f"{wavelength-0.5:.2f} ~ {wavelength+0.5:.2f}"
 
-def _get_hot_waverange():
-    """
-    判断波长热调谐范围
-    """
+def _get_wavelength_fields() -> Dict[str, str]:
+    """读取波长计数据，以保留两位小数的工作波长计算调谐上下限和热调谐范围。"""
     wavelength = _read_csv_cell(
-        r"C:\PTS\zhongzi\SeedValue\seedvalue.csv",
-        row_idx=1, col_idx=4, cast=float, fallback="未读取到电流数据",
+        r"C:\PTS\zhongzi\WaveLength\wavelength.csv",
+        row_idx=0, col_idx=0, cast=float, fallback=None,
     )
-    if not isinstance(wavelength, (int, float)):
-        # 文件缺失时 fallback 为字符串，直接返回占位文本，避免 str 与 int 比较报错
-        return wavelength
-    if wavelength < 1200: return 0.7
-    else: return 1
+    if wavelength is None or not math.isfinite(wavelength):
+        missing = "(未读取到波长数据)"
+        return {
+            "text_center_wavelength": missing,
+            "text_waverange": missing,
+            "text_hot_waverange": missing,
+        }
+
+    center = round(wavelength, 2)
+    offset = 0.35 if center < 1200 else 0.50
+    return {
+        "text_center_wavelength": f"{center:.2f}",
+        "text_waverange": f"{center - offset:.2f} ~ {center + offset:.2f}",
+        "text_hot_waverange": f"{2 * offset:g}",
+    }
+
 
 def _check_single_freq_result():
     """
@@ -154,10 +154,7 @@ def assemble_report_data():
             row_idx=1, col_idx=0, cast=float, fallback="(未读取到温度上限)",
         ),
 
-        "text_waverange": _get_waverange(),
-
-        "text_hot_waverange": _get_hot_waverange(),
-
+        **_get_wavelength_fields(),
 
         # ---- Fig.1 相对强度噪声 (Rin) ----
         "img_rin": "" if dc_failed else str(RIN_REPORT_DIR / "Rin.png"),
@@ -171,10 +168,6 @@ def assemble_report_data():
         "text_PZT_range": _read_csv_cell(
             r"C:\PTS\zhongzi\WaveLength\PZT_range.csv",
             row_idx=1, col_idx=2, cast=float, fallback="(未读取到PZT数据)",
-        ),
-        "text_center_wavelength": _read_csv_cell(
-            r"C:\PTS\zhongzi\WaveLength\wavelength.csv",
-            row_idx=0, col_idx=0, cast=lambda v: f"{float(v):.2f}", fallback="(未读取到波长数据)",
         ),
 
         # ---- Fig.3 光谱信噪比 ----
