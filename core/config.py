@@ -90,7 +90,7 @@ class DataDirectories:
     single_freq_1_5um: Path = field(default_factory=lambda: _PROJECT_ROOT / "SingleFrequency" / "1.5μm")
     time_domain:   Path = field(default_factory=lambda: _PROJECT_ROOT / "TimeDomain")
     seed_value:    Path = field(default_factory=lambda: _PROJECT_ROOT / "SeedValue")
-    report:        Path = Path(r"C:\PTS\report")
+    report:        Path = Path(r"C:\PTS\report\zhongzi")
 
 
 # ========================== 系统路径（DLL、字体等） ==========================
