@@ -144,7 +144,7 @@ def assemble_report_data():
         # ---- 测试数据 ----
         "text_current": _read_csv_cell(
             r"C:\PTS\zhongzi\SeedValue\seedvalue.csv",
-            row_idx=1, col_idx=8, cast=float, fallback="(未读取到电流数据)",
+            row_idx=1, col_idx=7, cast=float, fallback="(未读取到电流数据)",  # 设置电流
         ),
 
         "text_temp": f"{_read_csv_cell(
